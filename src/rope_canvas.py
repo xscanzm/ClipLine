@@ -17,7 +17,7 @@ from .card_item import (
 from .config import config
 from .line import Line
 
-PANEL_HEIGHT = 260.0
+PANEL_HEIGHT = 360.0
 ROPE_TOP = 14.0
 CARD_GAP = 22.0
 
@@ -183,14 +183,79 @@ class RopeCanvas(QWidget):
         t.translate(-anchor_x, -anchor_y)
         return t, card_rect, cross_rect, QPointF(anchor_x, anchor_y)
 
+    def get_shot_check_rect(self, item: CardItem, card_rect: QRectF) -> QRectF:
+        return QRectF(card_rect.right() - 23.0, card_rect.top() + 5.0, 18.0, 18.0)
+
+    def get_note_header_buttons(self, item: CardItem, card_rect: QRectF) -> Tuple[QRectF, QRectF]:
+        if not item.is_note:
+            return QRectF(), QRectF()
+        if not item.multi_select_mode:
+            btn_w = 46.0
+            btn1 = QRectF(card_rect.right() - 22.0 - btn_w, card_rect.top() + 3.5, btn_w, 17.0)
+            return btn1, QRectF()
+        else:
+            btn_w = 34.0
+            btn_quit = QRectF(card_rect.right() - 22.0 - btn_w, card_rect.top() + 3.5, btn_w, 17.0)
+            btn_all = QRectF(btn_quit.left() - btn_w - 4.0, card_rect.top() + 3.5, btn_w, 17.0)
+            return btn_all, btn_quit
+
+    def get_note_capsule_rects(self, item: CardItem, card_rect: QRectF) -> Tuple[QRectF, QRectF, QRectF]:
+        if not item.is_note or not item.selected_snippet_ids:
+            return QRectF(), QRectF(), QRectF()
+        h = 28.0
+        w_copy = 114.0
+        w_close = 24.0
+        total_w = w_copy + w_close + 6.0
+        x = card_rect.center().x() - total_w / 2.0
+        y = card_rect.bottom() + 8.0
+        total_rect = QRectF(x, y, total_w, h)
+        copy_rect = QRectF(x, y, w_copy, h)
+        close_rect = QRectF(x + total_w - w_close, y, w_close, h)
+        return total_rect, copy_rect, close_rect
+
+    def get_shot_capsule_rects(self, width: float) -> Tuple[QRectF, QRectF, QRectF, QRectF]:
+        selected_shots = self.line.get_selected_screenshots()
+        if not selected_shots:
+            return QRectF(), QRectF(), QRectF(), QRectF()
+        h = 32.0
+        count = len(selected_shots)
+        w_copy = 118.0
+        w_stitch = 88.0
+        w_close = 28.0
+        total_w = w_copy + w_stitch + w_close + 12.0
+        x = (width - total_w) / 2.0
+        y = 312.0
+        total_rect = QRectF(x, y, total_w, h)
+        copy_rect = QRectF(x, y, w_copy, h)
+        stitch_rect = QRectF(x + w_copy + 6.0, y, w_stitch, h)
+        close_rect = QRectF(x + total_w - w_close, y, w_close, h)
+        return total_rect, copy_rect, stitch_rect, close_rect
+
     def hit_test_card_and_row(self, pt: QPointF) -> Tuple[Optional[CardItem], Optional[str], Optional[int], bool]:
         """
         Returns: (item, part, row_idx, is_row_del)
-        part: "cross" (card cross), "card", or None
-        row_idx: int index of snippet in item if hovering/clicking a row
-        is_row_del: True if mouse is over the row's delete button
+        part:
+          - "shot_capsule_copy", "shot_capsule_stitch", "shot_capsule_close", "shot_capsule"
+          - "note_capsule_copy", "note_capsule_close", "note_capsule"
+          - "note_btn_select", "note_btn_all", "note_btn_exit"
+          - "shot_check"
+          - "cross"
+          - "card"
         """
         width = float(self.width())
+
+        # 1. Global Screenshot Capsule
+        tot_shot, copy_shot, stitch_shot, close_shot = self.get_shot_capsule_rects(width)
+        if tot_shot.isValid() and tot_shot.contains(pt):
+            if copy_shot.contains(pt):
+                return None, "shot_capsule_copy", None, False
+            elif stitch_shot.contains(pt):
+                return None, "shot_capsule_stitch", None, False
+            elif close_shot.contains(pt):
+                return None, "shot_capsule_close", None, False
+            return None, "shot_capsule", None, False
+
+        # 2. Cards
         for it in reversed(self.line.items):
             if it.falling:
                 continue
@@ -200,9 +265,36 @@ class RopeCanvas(QWidget):
                 continue
             local_pt = inv.map(pt)
 
-            if cross_rect.contains(local_pt) and it.hovered:
+            # Note card floating capsule
+            if it.is_note and it.selected_snippet_ids:
+                tot_nc, copy_nc, close_nc = self.get_note_capsule_rects(it, card_rect)
+                if tot_nc.isValid() and tot_nc.contains(local_pt):
+                    if copy_nc.contains(local_pt):
+                        return it, "note_capsule_copy", None, False
+                    elif close_nc.contains(local_pt):
+                        return it, "note_capsule_close", None, False
+                    return it, "note_capsule", None, False
+
+            # Note header buttons
+            if it.is_note:
+                btn1, btn2 = self.get_note_header_buttons(it, card_rect)
+                if btn1.isValid() and btn1.contains(local_pt):
+                    return it, ("note_btn_all" if it.multi_select_mode else "note_btn_select"), None, False
+                if btn2.isValid() and btn2.contains(local_pt):
+                    return it, "note_btn_exit", None, False
+
+            # Screenshot check circle
+            if not it.is_note:
+                chk_rect = self.get_shot_check_rect(it, card_rect)
+                has_any_selected = bool(self.line.get_selected_screenshots())
+                if (it.hovered or it.selected or has_any_selected) and chk_rect.contains(local_pt):
+                    return it, "shot_check", None, False
+
+            # Cross discard
+            if cross_rect.contains(local_pt) and (it.hovered or it.is_note):
                 return it, "cross", None, False
 
+            # Card body
             if card_rect.contains(local_pt):
                 if it.is_note:
                     row_idx, is_del = it.hit_test_row(local_pt, card_rect)
@@ -237,6 +329,9 @@ class RopeCanvas(QWidget):
         # 3. Paint Hanging Cards (both Screenshots & Sticky Notes)
         for it in self.line.items:
             self._paint_card(painter, it, width)
+
+        # 4. Paint Global Screenshot Capsule if any screenshots are selected
+        self._paint_shot_capsule(painter, width)
 
     def _paint_rope(self, painter: QPainter, width: float):
         sag = sag_amount(width)
@@ -367,8 +462,32 @@ class RopeCanvas(QWidget):
             painter.drawLine(QPointF(cx - r, cy - r), QPointF(cx + r, cy + r))
             painter.drawLine(QPointF(cx - r, cy + r), QPointF(cx + r, cy - r))
 
-        # E. Copied Feedback Badge ("✓ 已复制")
-        if item.is_copied or item.is_row_copied:
+        # E. Checkbox on Screenshot Card (Top-Right)
+        if not item.is_note and not item.falling:
+            has_any_selected = bool(self.line.get_selected_screenshots())
+            if item.hovered or item.selected or has_any_selected:
+                chk_rect = self.get_shot_check_rect(item, card_rect)
+                chk_path = QPainterPath()
+                chk_path.addEllipse(chk_rect)
+                if item.selected:
+                    painter.fillPath(chk_path, QColor(66, 133, 244))
+                    painter.strokePath(chk_path, QPen(QColor(255, 255, 255), 1.2))
+                    painter.setPen(QPen(QColor(255, 255, 255), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    cx, cy = chk_rect.center().x(), chk_rect.center().y()
+                    painter.drawLine(QPointF(cx - 3.5, cy), QPointF(cx - 0.8, cy + 2.8))
+                    painter.drawLine(QPointF(cx - 0.8, cy + 2.8), QPointF(cx + 4.0, cy - 2.8))
+                else:
+                    painter.fillPath(chk_path, QColor(255, 255, 255, 220))
+                    painter.strokePath(chk_path, QPen(QColor(120, 130, 145, 180), 1.1))
+
+        # F. Note Card Multi-select Floating Capsule (below note card)
+        if item.is_note and item.selected_snippet_ids:
+            tot_nc, copy_nc, close_nc = self.get_note_capsule_rects(item, card_rect)
+            if tot_nc.isValid():
+                self._paint_note_capsule(painter, item, tot_nc, copy_nc, close_nc)
+
+        # G. Copied Feedback Badge ("✓ 已复制")
+        elif item.is_copied or item.is_row_copied:
             badge_alpha = item.copied_alpha if item.is_copied else item.copied_row_alpha
             painter.save()
             painter.setOpacity(badge_alpha)
@@ -400,6 +519,121 @@ class RopeCanvas(QWidget):
 
         painter.restore()
 
+    def _paint_note_capsule(self, painter: QPainter, item: CardItem, tot: QRectF, copy_rect: QRectF, close_rect: QRectF):
+        count = len(item.selected_snippet_ids)
+        painter.save()
+
+        # Shadow
+        shadow_rect = tot.adjusted(0, 1.8, 0, 1.8)
+        shadow_path = QPainterPath()
+        shadow_path.addRoundedRect(shadow_rect, tot.height() / 2.0, tot.height() / 2.0)
+        painter.fillPath(shadow_path, QColor(0, 0, 0, 42))
+
+        # Body
+        cap_path = QPainterPath()
+        cap_path.addRoundedRect(tot, tot.height() / 2.0, tot.height() / 2.0)
+        painter.fillPath(cap_path, QColor(255, 255, 255, 252))
+        painter.strokePath(cap_path, QPen(QColor(0, 0, 0, 30), 0.8))
+
+        # Copy button
+        is_copy_hov = (self._hovered_part == "note_capsule_copy" and self._hovered_item_id == item.id)
+        if is_copy_hov:
+            cp_path = QPainterPath()
+            cp_path.addRoundedRect(copy_rect.adjusted(2, 2, -2, -2), (tot.height() - 4) / 2.0, (tot.height() - 4) / 2.0)
+            painter.fillPath(cp_path, QColor(66, 133, 244, 25))
+
+        copy_font = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
+        painter.setFont(copy_font)
+        painter.setPen(QColor(25, 110, 230) if is_copy_hov else QColor(35, 45, 60))
+        painter.drawText(copy_rect, Qt.AlignmentFlag.AlignCenter, f"📋 复制所选 ({count})")
+
+        # Separator
+        sep_x = copy_rect.right() + 2.0
+        painter.setPen(QPen(QColor(0, 0, 0, 30), 0.8))
+        painter.drawLine(QPointF(sep_x, tot.top() + 5.0), QPointF(sep_x, tot.bottom() - 5.0))
+
+        # Close button
+        is_close_hov = (self._hovered_part == "note_capsule_close" and self._hovered_item_id == item.id)
+        if is_close_hov:
+            cl_path = QPainterPath()
+            cl_path.addEllipse(close_rect.adjusted(2, 2, -2, -2))
+            painter.fillPath(cl_path, QColor(220, 60, 60, 35))
+
+        cx, cy = close_rect.center().x(), close_rect.center().y()
+        r = 3.2
+        painter.setPen(QPen(QColor(210, 50, 50) if is_close_hov else QColor(130, 135, 145), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(cx - r, cy - r), QPointF(cx + r, cy + r))
+        painter.drawLine(QPointF(cx - r, cy + r), QPointF(cx + r, cy - r))
+
+        painter.restore()
+
+    def _paint_shot_capsule(self, painter: QPainter, width: float):
+        tot, copy_rect, stitch_rect, close_rect = self.get_shot_capsule_rects(width)
+        if not tot.isValid():
+            return
+
+        selected_count = len(self.line.get_selected_screenshots())
+        painter.save()
+
+        # Capsule Shadow
+        shadow_rect = tot.adjusted(0, 2.5, 0, 2.5)
+        shadow_path = QPainterPath()
+        shadow_path.addRoundedRect(shadow_rect, tot.height() / 2.0, tot.height() / 2.0)
+        painter.fillPath(shadow_path, QColor(0, 0, 0, 40))
+
+        # Capsule Background
+        cap_path = QPainterPath()
+        cap_path.addRoundedRect(tot, tot.height() / 2.0, tot.height() / 2.0)
+        painter.fillPath(cap_path, QColor(255, 255, 255, 250))
+        painter.strokePath(cap_path, QPen(QColor(0, 0, 0, 30), 0.9))
+
+        # 1. Copy Button
+        is_copy_hov = (self._hovered_part == "shot_capsule_copy")
+        if is_copy_hov:
+            cp_path = QPainterPath()
+            cp_path.addRoundedRect(copy_rect.adjusted(2, 2, -2, -2), (tot.height() - 4) / 2.0, (tot.height() - 4) / 2.0)
+            painter.fillPath(cp_path, QColor(66, 133, 244, 25))
+
+        copy_font = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
+        painter.setFont(copy_font)
+        painter.setPen(QColor(25, 105, 225) if is_copy_hov else QColor(35, 45, 60))
+        painter.drawText(copy_rect, Qt.AlignmentFlag.AlignCenter, f"📋 批量复制 ({selected_count})")
+
+        # Separator 1
+        sep1_x = copy_rect.right() + 3.0
+        painter.setPen(QPen(QColor(0, 0, 0, 30), 1.0))
+        painter.drawLine(QPointF(sep1_x, tot.top() + 6.0), QPointF(sep1_x, tot.bottom() - 6.0))
+
+        # 2. Stitch Button
+        is_stitch_hov = (self._hovered_part == "shot_capsule_stitch")
+        if is_stitch_hov:
+            st_path = QPainterPath()
+            st_path.addRoundedRect(stitch_rect.adjusted(2, 2, -2, -2), (tot.height() - 4) / 2.0, (tot.height() - 4) / 2.0)
+            painter.fillPath(st_path, QColor(66, 133, 244, 25))
+
+        painter.setPen(QColor(25, 105, 225) if is_stitch_hov else QColor(50, 60, 75))
+        painter.drawText(stitch_rect, Qt.AlignmentFlag.AlignCenter, "🖼️ 拼长图")
+
+        # Separator 2
+        sep2_x = stitch_rect.right() + 3.0
+        painter.setPen(QPen(QColor(0, 0, 0, 30), 1.0))
+        painter.drawLine(QPointF(sep2_x, tot.top() + 6.0), QPointF(sep2_x, tot.bottom() - 6.0))
+
+        # 3. Close Button
+        is_close_hov = (self._hovered_part == "shot_capsule_close")
+        if is_close_hov:
+            cl_path = QPainterPath()
+            cl_path.addEllipse(close_rect.adjusted(3, 3, -3, -3))
+            painter.fillPath(cl_path, QColor(220, 60, 60, 35))
+
+        cx, cy = close_rect.center().x(), close_rect.center().y()
+        r = 3.6
+        painter.setPen(QPen(QColor(210, 50, 50) if is_close_hov else QColor(130, 135, 145), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(cx - r, cy - r), QPointF(cx + r, cy + r))
+        painter.drawLine(QPointF(cx - r, cy + r), QPointF(cx + r, cy - r))
+
+        painter.restore()
+
     def _paint_sticky_note(self, painter: QPainter, item: CardItem, card_rect: QRectF):
         p = item.palette
         is_zh = config.get("language") == "zh"
@@ -428,7 +662,29 @@ class RopeCanvas(QWidget):
         painter.fillPath(fold_triangle, p["fold"])
         painter.strokePath(fold_triangle, QPen(p["border"], 0.8))
 
-        # 3. Header: Pinned margin (便签X条 header text removed per user request)
+        # 3. Header: Pinned margin & Multi-select header buttons
+        btn1, btn2 = self.get_note_header_buttons(item, card_rect)
+        if btn1.isValid():
+            btn1_path = QPainterPath()
+            btn1_path.addRoundedRect(btn1, 3.5, 3.5)
+            is_b1_hov = (self._hovered_part in ("note_btn_select", "note_btn_all") and self._hovered_item_id == item.id)
+            painter.fillPath(btn1_path, QColor(0, 0, 0, 22 if is_b1_hov else 10))
+            painter.strokePath(btn1_path, QPen(p["border"], 0.7))
+            btn1_font = QFont("Segoe UI", 7, QFont.Weight.Medium)
+            painter.setFont(btn1_font)
+            painter.setPen(p["text"])
+            painter.drawText(btn1, Qt.AlignmentFlag.AlignCenter, "☑ 多选" if not item.multi_select_mode else "全选")
+
+        if btn2.isValid():
+            btn2_path = QPainterPath()
+            btn2_path.addRoundedRect(btn2, 3.5, 3.5)
+            is_b2_hov = (self._hovered_part == "note_btn_exit" and self._hovered_item_id == item.id)
+            painter.fillPath(btn2_path, QColor(220, 50, 50, 30 if is_b2_hov else 12))
+            painter.strokePath(btn2_path, QPen(QColor(220, 50, 50, 160 if is_b2_hov else 80), 0.7))
+            btn2_font = QFont("Segoe UI", 7, QFont.Weight.Medium)
+            painter.setFont(btn2_font)
+            painter.setPen(QColor(200, 40, 40) if is_b2_hov else p["text"])
+            painter.drawText(btn2, Qt.AlignmentFlag.AlignCenter, "退出")
 
         # Subtle separator line below header
         painter.setPen(QPen(p["border"], 0.6))
@@ -450,6 +706,7 @@ class RopeCanvas(QWidget):
                 continue
 
             row_rect = QRectF(list_rect.left(), row_y, list_rect.width(), ROW_HEIGHT)
+            is_selected = (snip.id in item.selected_snippet_ids)
             is_hover = (item.hovered and item.hovered_row_idx == idx)
             is_copied = (item.is_row_copied and item.copied_row_idx == idx)
 
@@ -459,18 +716,38 @@ class RopeCanvas(QWidget):
                 cop_path.addRoundedRect(row_rect.adjusted(1, 1, -1, -1), 3.0, 3.0)
                 painter.fillPath(cop_path, QColor(76, 175, 80, 50))
                 painter.strokePath(cop_path, QPen(QColor(76, 175, 80, 180), 0.8))
+            elif is_selected:
+                sel_path = QPainterPath()
+                sel_path.addRoundedRect(row_rect.adjusted(1, 1, -1, -1), 3.0, 3.0)
+                painter.fillPath(sel_path, QColor(66, 133, 244, 45))
+                painter.strokePath(sel_path, QPen(QColor(66, 133, 244, 180), 0.9))
             elif is_hover:
                 hov_path = QPainterPath()
                 hov_path.addRoundedRect(row_rect.adjusted(1, 1, -1, -1), 3.0, 3.0)
                 painter.fillPath(hov_path, p.get("highlight", QColor(0, 0, 0, 14)))
 
-            # Number (1..10 or 11..20)
-            num_str = f"{idx + 1 + (item.card_index * 10)}."
+            # Number (1..10 or 11..20) or Selection Checkbox
             num_rect = QRectF(row_rect.left() + 2.0, row_y, 18.0, ROW_HEIGHT)
-            num_font = QFont("Segoe UI", 8, QFont.Weight.Bold if is_copied else QFont.Weight.Normal)
-            painter.setFont(num_font)
-            painter.setPen(QColor(46, 125, 50) if is_copied else p["subtext"])
-            painter.drawText(num_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, num_str)
+            if is_selected:
+                chk_box = QRectF(row_rect.left() + 3.0, row_y + 4.5, 13.0, 13.0)
+                chk_path = QPainterPath()
+                chk_path.addRoundedRect(chk_box, 2.5, 2.5)
+                painter.fillPath(chk_path, QColor(66, 133, 244))
+                painter.setPen(QPen(QColor(255, 255, 255), 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                cx, cy = chk_box.center().x(), chk_box.center().y()
+                painter.drawLine(QPointF(cx - 3.2, cy), QPointF(cx - 0.8, cy + 2.5))
+                painter.drawLine(QPointF(cx - 0.8, cy + 2.5), QPointF(cx + 3.4, cy - 2.5))
+            elif item.multi_select_mode:
+                chk_box = QRectF(row_rect.left() + 3.0, row_y + 4.5, 13.0, 13.0)
+                chk_path = QPainterPath()
+                chk_path.addRoundedRect(chk_box, 2.5, 2.5)
+                painter.strokePath(chk_path, QPen(p["subtext"], 1.0))
+            else:
+                num_str = f"{idx + 1 + (item.card_index * 10)}."
+                num_font = QFont("Segoe UI", 8, QFont.Weight.Bold if is_copied else QFont.Weight.Normal)
+                painter.setFont(num_font)
+                painter.setPen(QColor(46, 125, 50) if is_copied else p["subtext"])
+                painter.drawText(num_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, num_str)
 
             # Text preview
             text_x = row_rect.left() + 20.0
@@ -561,13 +838,16 @@ class RopeCanvas(QWidget):
         glass_grad.setColorAt(1.0, QColor(245, 248, 252, 210))
         painter.fillPath(card_path, QBrush(glass_grad))
 
-        # Specular border
-        border_grad = QLinearGradient(card_rect.topLeft(), card_rect.bottomLeft())
-        border_grad.setColorAt(0.0, QColor(255, 255, 255, 240))
-        border_grad.setColorAt(0.5, QColor(255, 255, 255, 120))
-        border_grad.setColorAt(1.0, QColor(210, 220, 235, 140))
-        painter.strokePath(card_path, QPen(QBrush(border_grad), 1.0))
-        painter.strokePath(card_path, QPen(QColor(0, 0, 0, 18), 0.5))
+        # Specular border or Selected border
+        if item.selected:
+            painter.strokePath(card_path, QPen(QColor(66, 133, 244), 2.2))
+        else:
+            border_grad = QLinearGradient(card_rect.topLeft(), card_rect.bottomLeft())
+            border_grad.setColorAt(0.0, QColor(255, 255, 255, 240))
+            border_grad.setColorAt(0.5, QColor(255, 255, 255, 120))
+            border_grad.setColorAt(1.0, QColor(210, 220, 235, 140))
+            painter.strokePath(card_path, QPen(QBrush(border_grad), 1.0))
+            painter.strokePath(card_path, QPen(QColor(0, 0, 0, 18), 0.5))
 
         # Inner Photo Thumbnail
         photo_rect = card_rect.adjusted(FRAME_INSET, FRAME_INSET, -FRAME_INSET, -FRAME_INSET)
@@ -609,7 +889,11 @@ class RopeCanvas(QWidget):
         self._hovered_item_id = item.id if item else None
         self._hovered_part = part
 
-        if part == "cross" or is_row_del or (item and item.is_note and row_idx is not None) or part == "card":
+        cursor_parts = (
+            "cross", "shot_check", "shot_capsule_copy", "shot_capsule_stitch", "shot_capsule_close",
+            "note_capsule_copy", "note_capsule_close", "note_btn_select", "note_btn_all", "note_btn_exit"
+        )
+        if part in cursor_parts or is_row_del or (item and item.is_note and row_idx is not None) or part == "card":
             self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         else:
             self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
@@ -628,39 +912,140 @@ class RopeCanvas(QWidget):
         if changed:
             self.update()
 
+    def keyPressEvent(self, event):
+        modifiers = event.modifiers()
+        is_ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+        if is_ctrl and event.key() == Qt.Key.Key_C:
+            for it in self.line.items:
+                if it.is_note and it.selected_snippet_ids:
+                    self.line.copy_selected_snippets(it)
+                    self.update()
+                    return
+            if self.line.get_selected_screenshots():
+                self.line.copy_selected_screenshots()
+                self.update()
+                return
+        elif event.key() == Qt.Key.Key_Escape:
+            self.line.clear_all_selections()
+            self.update()
+            return
+        super().keyPressEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position()
+            modifiers = event.modifiers()
+            is_ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+            is_shift = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+
             item, part, row_idx, is_row_del = self.hit_test_card_and_row(pos)
 
+            # 1. Global Screenshot Capsule clicks
+            if part == "shot_capsule_copy":
+                self.line.copy_selected_screenshots()
+                self.update()
+                return
+            elif part == "shot_capsule_stitch":
+                self.line.stitch_and_copy_selected_screenshots()
+                self.update()
+                return
+            elif part == "shot_capsule_close":
+                self.line.clear_all_selections()
+                self.update()
+                return
+
+            # 2. Note Capsule clicks
+            if item and part == "note_capsule_copy":
+                self.line.copy_selected_snippets(item)
+                self.update()
+                return
+            elif item and part == "note_capsule_close":
+                item.clear_snippet_selection()
+                self.update()
+                return
+
+            # 3. Note Header Buttons
+            if item and part == "note_btn_select":
+                item.multi_select_mode = True
+                self.update()
+                return
+            elif item and part == "note_btn_all":
+                item.select_all_snippets()
+                self.update()
+                return
+            elif item and part == "note_btn_exit":
+                item.clear_snippet_selection()
+                self.update()
+                return
+
+            # 4. Cross discard
             if item and part == "cross":
                 self.line.discard(item.id)
                 return
 
+            # 5. Screenshot Check Circle click
+            if item and part == "shot_check":
+                item.selected = not item.selected
+                self.update()
+                return
+
+            # 6. Note row click
             if item and item.is_note:
                 if is_row_del and row_idx is not None and 0 <= row_idx < len(item.snippets):
                     snip_id = item.snippets[row_idx].id
                     self.line.remove_snippet(snip_id)
                     return
                 elif row_idx is not None and 0 <= row_idx < len(item.snippets):
+                    snip = item.snippets[row_idx]
+                    if is_ctrl or item.multi_select_mode:
+                        item.toggle_select_snippet(snip.id)
+                        item.last_selected_row_idx = row_idx
+                        self.update()
+                        return
+                    elif is_shift:
+                        if item.last_selected_row_idx is not None:
+                            item.select_range_snippets(item.last_selected_row_idx, row_idx)
+                        else:
+                            item.toggle_select_snippet(snip.id)
+                        item.last_selected_row_idx = row_idx
+                        self.update()
+                        return
+                    else:
+                        self._press_down_pos = pos
+                        self._press_item_id = item.id
+                        self._press_row_idx = row_idx
+                        self._did_long_press = False
+                        item.pressed = True
+                        item.press_start_time = time.time()
+                        self.update()
+                        return
+
+            # 7. Screenshot card click
+            if item and not item.is_note and part == "card":
+                if is_ctrl:
+                    item.selected = not item.selected
+                    self.update()
+                    return
+                elif is_shift:
+                    shots = [it for it in self.line.items if not it.is_note]
+                    curr_idx = shots.index(item) if item in shots else 0
+                    prev_selected = [i for i, it in enumerate(shots) if it.selected]
+                    start_i = prev_selected[-1] if prev_selected else 0
+                    low, high = min(start_i, curr_idx), max(start_i, curr_idx)
+                    for i in range(low, high + 1):
+                        shots[i].selected = True
+                    self.update()
+                    return
+                else:
                     self._press_down_pos = pos
                     self._press_item_id = item.id
-                    self._press_row_idx = row_idx
+                    self._press_row_idx = None
                     self._did_long_press = False
                     item.pressed = True
                     item.press_start_time = time.time()
+                    self._long_press_timer.start()
                     self.update()
                     return
-
-            if item and part == "card":
-                self._press_down_pos = pos
-                self._press_item_id = item.id
-                self._press_row_idx = None
-                self._did_long_press = False
-                item.pressed = True
-                item.press_start_time = time.time()
-                self._long_press_timer.start()
-                self.update()
 
         elif event.button() == Qt.MouseButton.RightButton:
             pos = event.position()

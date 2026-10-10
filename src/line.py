@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import QApplication
 
 from .card_item import CardItem, TextSnippet
 from .config import config, get_inbox_dir
+from .image_stitcher import copy_stitched_image_to_clipboard
 from .markup_helper import markup_helper
 from .recycle_bin import send_to_recycle_bin
 from .sound_player import sound_player
@@ -137,6 +138,96 @@ class Line(QObject):
         card_item.copied_row_time = time.time()
         card_item.nudge(2.5)
         self.item_copied.emit(card_item.id)
+
+    def copy_selected_snippets(self, card_item: CardItem) -> int:
+        if not card_item.is_note or not card_item.selected_snippet_ids:
+            return 0
+
+        # Maintain visual top-to-bottom order
+        selected_texts = [
+            s.text for s in card_item.snippets
+            if s.id in card_item.selected_snippet_ids
+        ]
+        if not selected_texts:
+            return 0
+
+        combined = "\n".join(selected_texts)
+        setattr(QApplication.instance(), "_is_self_copy", True)
+        QApplication.clipboard().setText(combined)
+        QTimer.singleShot(500, lambda: setattr(QApplication.instance(), "_is_self_copy", False))
+
+        sound_player.play_tink()
+        count = len(selected_texts)
+        card_item.clear_snippet_selection()
+        card_item.copied_row_idx = 0
+        card_item.copied_row_time = time.time()
+        card_item.nudge(2.5)
+        self.item_copied.emit(card_item.id)
+        self.items_changed.emit()
+        return count
+
+    def get_selected_screenshots(self) -> List[CardItem]:
+        return [it for it in self.screenshots if it.selected and not it.falling]
+
+    def copy_selected_screenshots(self) -> int:
+        selected_items = self.get_selected_screenshots()
+        if not selected_items:
+            return 0
+
+        paths = [it.path for it in selected_items if it.path and it.path.exists()]
+        if not paths:
+            return 0
+
+        from PyQt6.QtCore import QMimeData
+        mime = QMimeData()
+        urls = [QUrl.fromLocalFile(str(p)) for p in paths]
+        mime.setUrls(urls)
+        mime.setText("\n".join(str(p) for p in paths))
+        if paths:
+            img = QImage(str(paths[0]))
+            if not img.isNull():
+                mime.setImageData(img)
+
+        setattr(QApplication.instance(), "_is_self_copy", True)
+        QApplication.clipboard().setMimeData(mime)
+        QTimer.singleShot(500, lambda: setattr(QApplication.instance(), "_is_self_copy", False))
+
+        sound_player.play_tink()
+        count = len(selected_items)
+        for it in selected_items:
+            it.selected = False
+            it.copied_time = time.time()
+            it.nudge(2.5)
+
+        self.items_changed.emit()
+        return count
+
+    def stitch_and_copy_selected_screenshots(self) -> bool:
+        selected_items = self.get_selected_screenshots()
+        if not selected_items:
+            return False
+
+        paths = [it.path for it in selected_items if it.path and it.path.exists()]
+        if not paths:
+            return False
+
+        success = copy_stitched_image_to_clipboard(paths)
+        if success:
+            sound_player.play_tink()
+            for it in selected_items:
+                it.selected = False
+                it.copied_time = time.time()
+                it.nudge(2.5)
+            self.items_changed.emit()
+            return True
+        return False
+
+    def clear_all_selections(self):
+        for it in self.screenshots:
+            it.selected = False
+        self._note_card_1.clear_snippet_selection()
+        self._note_card_2.clear_snippet_selection()
+        self.items_changed.emit()
 
     # MARK: Screenshot Cards Handling
     def hang(self, path: Path, quietly: bool = False) -> Optional[CardItem]:

@@ -118,13 +118,20 @@ class CardItem:
 
         # Note Card specific attributes
         self.card_index = card_index  # 0 for Card #1, 1 for Card #2
-        self.snippets: List[TextSnippet] = snippets or []
+        self._snippets: List[TextSnippet] = []
         self.scroll_y: float = 0.0
         self.target_scroll_y: float = 0.0
         self.hovered_row_idx: Optional[int] = None
         self.hovered_del_row: Optional[int] = None
         self.copied_row_idx: Optional[int] = None
         self.copied_row_time: float = 0.0
+
+        # Multi-select states
+        self.selected: bool = False  # Used for screenshot card multi-select
+        self.hovered_check: bool = False
+        self.selected_snippet_ids: set = set()  # Used for note snippet multi-select
+        self.multi_select_mode: bool = False
+        self.last_selected_row_idx: Optional[int] = None
 
         # Dimensions
         if self.item_type == "note":
@@ -133,6 +140,7 @@ class CardItem:
             self.photo_w = 0.0
             self.photo_h = 0.0
             self.thumb_pixmap = None
+            self.snippets = snippets or []
         else:
             self.card_w = PHOTO_CARD_WIDTH
             self.photo_w = MAX_PHOTO_W
@@ -141,6 +149,44 @@ class CardItem:
             self.thumb_pixmap: Optional[QPixmap] = None
             if self.path:
                 self.load_thumbnail()
+
+    def toggle_select_snippet(self, snip_id: str):
+        if snip_id in self.selected_snippet_ids:
+            self.selected_snippet_ids.remove(snip_id)
+        else:
+            self.selected_snippet_ids.add(snip_id)
+
+    def select_all_snippets(self):
+        self.selected_snippet_ids = {s.id for s in self._snippets}
+
+    def clear_snippet_selection(self):
+        self.selected_snippet_ids.clear()
+        self.multi_select_mode = False
+        self.last_selected_row_idx = None
+
+    def select_range_snippets(self, from_idx: int, to_idx: int):
+        low = max(0, min(from_idx, to_idx))
+        high = min(len(self._snippets) - 1, max(from_idx, to_idx))
+        for i in range(low, high + 1):
+            self.selected_snippet_ids.add(self._snippets[i].id)
+
+    @property
+    def snippets(self) -> List[TextSnippet]:
+        return self._snippets
+
+    @snippets.setter
+    def snippets(self, value: List[TextSnippet]):
+        self._snippets = value or []
+        self.update_note_dimensions()
+
+    def update_note_dimensions(self):
+        if self.item_type == "note":
+            count = len(self._snippets)
+            if count <= 5:
+                self.card_h = NOTE_CARD_HEIGHT
+            else:
+                self.card_h = NOTE_CARD_HEIGHT + (count - 5) * ROW_HEIGHT
+            self.clamp_scroll()
 
     @property
     def is_note(self) -> bool:

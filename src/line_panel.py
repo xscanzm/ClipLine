@@ -106,9 +106,9 @@ class LinePanel(QWidget):
                         screen_y -= 0x10000
 
                     local_pt = self.mapFromGlobal(QPoint(screen_x, screen_y))
-                    item, _ = self.canvas.hit_test_local(QPointF(local_pt.x(), local_pt.y()))
+                    item, part = self.canvas.hit_test_local(QPointF(local_pt.x(), local_pt.y()))
 
-                    if item is not None:
+                    if item is not None or part is not None:
                         return True, 1  # HTCLIENT (Catch mouse click/drag)
                     else:
                         return True, -1  # HTTRANSPARENT (Pass click to background window)
