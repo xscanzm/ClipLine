@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional, Union
 from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QClipboard, QImage
 from PyQt6.QtWidgets import QApplication
@@ -39,6 +39,7 @@ class Line(QObject):
         # Persistent note cards to maintain physics and scroll state
         self._note_card_1 = CardItem(item_type="note", card_index=0)
         self._note_card_2 = CardItem(item_type="note", card_index=1)
+        self._falling_notes: List[CardItem] = []
 
         # Wind / Breeze timer
         self._gust_timer = QTimer(self)
@@ -52,9 +53,10 @@ class Line(QObject):
     def live_count(self) -> int:
         return sum(1 for it in self.items if not it.falling)
 
-    def get_item(self, item_id: str) -> Optional[CardItem]:
+    def get_item(self, item_id: Any) -> Optional[CardItem]:
+        actual_id = item_id.id if isinstance(item_id, CardItem) else item_id
         for it in self.items:
-            if it.id == item_id:
+            if it.id == actual_id:
                 return it
         return None
 
@@ -76,6 +78,16 @@ class Line(QObject):
                 # Card #2 contains snippets 10..19 (older 10)
                 self._note_card_2.snippets = self.text_snippets[PAGE_CAPACITY:min(MAX_TEXT_SNIPPETS, total_snips)]
                 cards.append(self._note_card_2)
+            else:
+                self._note_card_2.snippets = []
+        else:
+            self._note_card_1.snippets = []
+            self._note_card_2.snippets = []
+
+        # 3. Include falling note cards currently in drop animation
+        for fn in self._falling_notes:
+            if fn not in cards:
+                cards.append(fn)
 
         self.items = cards
 
@@ -84,6 +96,12 @@ class Line(QObject):
         cleaned = text.strip()
         if not cleaned:
             return None
+
+        # Ensure note cards are active and not stuck in falling state
+        if self._note_card_1.falling:
+            self._note_card_1 = CardItem(item_type="note", card_index=0)
+        if self._note_card_2.falling:
+            self._note_card_2 = CardItem(item_type="note", card_index=1)
 
         # Deduplication: if exact text exists, move to index 0
         existing_idx = None
@@ -259,8 +277,9 @@ class Line(QObject):
         self.items_changed.emit()
         return item
 
-    def drop(self, item_id: str, quietly: bool = False):
-        item = self.get_item(item_id)
+    def drop(self, item_id: Any, quietly: bool = False):
+        actual_id = item_id.id if isinstance(item_id, CardItem) else item_id
+        item = self.get_item(actual_id)
         if not item or item.falling:
             return
 
@@ -270,39 +289,68 @@ class Line(QObject):
         if not quietly:
             sound_player.play_pop()
 
+        # Handle note cards drop immediately to preserve data consistency
+        if actual_id == self._note_card_1.id:
+            falling_card = self._note_card_1
+            self._falling_notes.append(falling_card)
+            # Remove first PAGE_CAPACITY snippets
+            self.text_snippets = self.text_snippets[PAGE_CAPACITY:]
+            # Recreate note card 1 as a brand new fresh instance
+            self._note_card_1 = CardItem(item_type="note", card_index=0)
+            self._rebuild_cards()
+            self.save()
+            self.items_changed.emit()
+            QTimer.singleShot(600, lambda: self._finalize_falling_note(falling_card))
+            return
+
+        elif actual_id == self._note_card_2.id:
+            falling_card = self._note_card_2
+            self._falling_notes.append(falling_card)
+            # Keep only first PAGE_CAPACITY snippets
+            self.text_snippets = self.text_snippets[:PAGE_CAPACITY]
+            # Recreate note card 2 as a brand new fresh instance
+            self._note_card_2 = CardItem(item_type="note", card_index=1)
+            self._rebuild_cards()
+            self.save()
+            self.items_changed.emit()
+            QTimer.singleShot(600, lambda: self._finalize_falling_note(falling_card))
+            return
+
+        # Screenshot drop
         self.save()
         self.items_changed.emit()
+        QTimer.singleShot(600, lambda: self._finalize_drop(actual_id))
 
-        QTimer.singleShot(600, lambda: self._finalize_drop(item_id))
+    def _finalize_falling_note(self, card: CardItem):
+        if card in self._falling_notes:
+            self._falling_notes.remove(card)
+        self._rebuild_cards()
+        self.items_changed.emit()
 
     def _finalize_drop(self, item_id: str):
-        if item_id == self._note_card_1.id:
-            # Clear first 10 text snippets
-            self.text_snippets = self.text_snippets[PAGE_CAPACITY:]
-        elif item_id == self._note_card_2.id:
-            # Clear 11..20 text snippets
-            self.text_snippets = self.text_snippets[:PAGE_CAPACITY]
-        else:
-            self.screenshots = [it for it in self.screenshots if it.id != item_id]
-
+        self.screenshots = [it for it in self.screenshots if it.id != item_id]
         self._rebuild_cards()
         self.save()
         self.items_changed.emit()
 
-    def discard(self, item_id: str, quietly: bool = False):
-        item = self.get_item(item_id)
+    def discard(self, item_id: Any, quietly: bool = False):
+        actual_id = item_id.id if isinstance(item_id, CardItem) else item_id
+        item = self.get_item(actual_id)
         if not item:
             return
 
         if item.is_note:
-            self.drop(item_id, quietly=quietly)
-        elif self.is_in_inbox(item_id):
-            self.trash(item_id, quietly=quietly)
+            self.drop(actual_id, quietly=quietly)
+        elif self.is_in_inbox(actual_id):
+            self.trash(actual_id, quietly=quietly)
         else:
-            self.drop(item_id, quietly=quietly)
+            self.drop(actual_id, quietly=quietly)
 
     def clear(self):
         self.text_snippets.clear()
+        self._note_card_1 = CardItem(item_type="note", card_index=0)
+        self._note_card_2 = CardItem(item_type="note", card_index=1)
+        self._falling_notes.clear()
         live_screenshots = [it for it in self.screenshots if not it.falling]
         for n, it in enumerate(live_screenshots):
             delay_ms = int(n * 60)

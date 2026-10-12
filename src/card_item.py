@@ -112,6 +112,7 @@ class CardItem:
         self.pressed: bool = False
         self.press_start_time: float = 0.0
         self.press_scale: float = 1.0
+        self.anchor_x: Optional[float] = None
 
         # Feedback
         self.copied_time: float = 0.0

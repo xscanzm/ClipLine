@@ -152,7 +152,12 @@ class RopeCanvas(QWidget):
             idx = 0
 
         positions = get_card_positions(self.line.items, width, self._scroll_x)
-        anchor_x = positions[idx] if 0 <= idx < len(positions) else width / 2.0
+        if item.falling and getattr(item, "anchor_x", None) is not None:
+            anchor_x = item.anchor_x
+        else:
+            anchor_x = positions[idx] if 0 <= idx < len(positions) else width / 2.0
+            if not item.falling:
+                item.anchor_x = anchor_x
         anchor_y = rope_y_at(anchor_x, width)
 
         card_top = anchor_y + (PIN_HEIGHT - PIN_OVERLAP) - PIN_ABOVE

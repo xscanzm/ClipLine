@@ -140,5 +140,74 @@ def test_note_cards_flow():
     assert len(line.items) == 0
     print("\n[SUCCESS] ALL NOTE CARD & SCREENSHOT LIMIT UNIT TESTS PASSED SUCCESSFULLY!")
 
+def test_note_card_drop_and_recovery():
+    """Verify that dropping card 1 transfers remaining snippets to a new card 1,
+    and dropping all cards allows subsequent copied text to display normally."""
+    app = QApplication.instance() or QApplication(sys.argv)
+    line = Line()
+    line.clear()
+
+    # 1. Add 15 text snippets -> 2 cards (Card 1 has 10, Card 2 has 5)
+    for i in range(1, 16):
+        line.hang_text(f"Snippet {i}", quietly=True)
+    assert len(line.text_snippets) == 15
+    active_cards = [item for item in line.items if not item.falling]
+    assert len(active_cards) == 2
+    old_card_1 = line._note_card_1
+    old_card_2 = line._note_card_2
+    assert len(old_card_1.snippets) == 10
+    assert len(old_card_2.snippets) == 5
+
+    # 2. Drop Card 1
+    line.drop(old_card_1)
+    # The old card 1 should be falling and in _falling_notes
+    assert old_card_1.falling is True
+    assert old_card_1 in line._falling_notes
+    # Remaining 5 snippets should now belong to the new card 1!
+    assert len(line.text_snippets) == 5
+    new_card_1 = line._note_card_1
+    assert new_card_1 is not old_card_1
+    assert new_card_1.falling is False
+    assert len(new_card_1.snippets) == 5
+    # Card 2 should now be empty and inactive
+    assert len(line._note_card_2.snippets) == 0
+
+    active_cards = [item for item in line.items if not item.falling]
+    assert len(active_cards) == 1
+    assert active_cards[0] is new_card_1
+    print("[OK] Dropping Card 1 transferred Card 2 snippets to newly resurrected Card 1 passed")
+
+    # 3. Drop the new Card 1 (closing all cards)
+    line.drop(new_card_1)
+    assert new_card_1.falling is True
+    assert new_card_1 in line._falling_notes
+    assert len(line.text_snippets) == 0
+    active_cards = [item for item in line.items if not item.falling]
+    assert len(active_cards) == 0
+    print("[OK] Dropping remaining Card 1 cleared all text snippets passed")
+
+    # 4. Copy new text -> Should immediately display a fresh, visible Card 1!
+    resurrected = line.hang_text("Resurrected Snippet", quietly=True)
+    assert resurrected is not None
+    assert resurrected.falling is False
+    assert not resurrected.snippets == []
+    assert resurrected.snippets[0].text == "Resurrected Snippet"
+    active_cards = [item for item in line.items if not item.falling]
+    assert len(active_cards) == 1
+    assert active_cards[0].snippets[0].text == "Resurrected Snippet"
+    print("[OK] Copying new text after dropping all cards successfully resurrects visible note card passed")
+
+    # 5. Test finalize falling note cleanup
+    assert len(line._falling_notes) >= 2
+    for fc in list(line._falling_notes):
+        line._finalize_falling_note(fc)
+    assert len(line._falling_notes) == 0
+    assert len(line.items) == 1
+    assert line.items[0] is line._note_card_1
+
+    line.clear()
+    print("[SUCCESS] NOTE CARD DROP AND RECOVERY TEST PASSED!")
+
 if __name__ == "__main__":
     test_note_cards_flow()
+    test_note_card_drop_and_recovery()

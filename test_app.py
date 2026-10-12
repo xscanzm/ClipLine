@@ -23,7 +23,7 @@ def test_full_pipeline():
     draw.text((50, 50), "Hello Tendedero Windows!", fill=(255, 255, 255, 255))
     img.save(test_img_path)
 
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
     tendedero_app = TendederoApp()
 
     # Hang test image
@@ -55,7 +55,8 @@ def test_full_pipeline():
         test_img_path.unlink()
 
     print("All pipeline tests PASSED!")
-    tendedero_app._quit()
+    tendedero_app.panel.close()
+    tendedero_app.tray.hide()
 
 if __name__ == "__main__":
     test_full_pipeline()
