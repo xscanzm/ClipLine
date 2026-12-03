@@ -1,15 +1,16 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-
-# PyInstaller & Build artifacts
-build/
+# Rust & Build artifacts
+target/
 dist/
+build/
 
-# Test artifacts & logs
+# Logs & Debug symbols
 *.log
+*.pdb
 app_error.log
+
+# Python legacy / test artifacts
+__pycache__/
+.pytest_cache/
 test_shot_*.png
 test_screenshot*.png
 
