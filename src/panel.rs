@@ -9,16 +9,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetLastInputInfo, RegisterHotKey, TrackMouseEvent, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, LASTINPUTINFO, MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
-    VK_ESCAPE, VK_SHIFT,
+    GetKeyState, RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_CONTROL,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
     CS_DBLCLKS, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WM_CREATE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
@@ -64,7 +63,7 @@ pub struct PanelState {
     pub hot_zone_since: Option<Instant>,
     pub away_since: Option<Instant>,
     pub hover_interval_ms: u32,
-    pub last_input_tick: u32,
+    pub last_cursor_pos: Option<(i32, i32)>,
 
     pub offset_y: f32,
     pub slide_mode: SlideMode,
@@ -109,7 +108,7 @@ impl PanelState {
             hot_zone_since: None,
             away_since: None,
             hover_interval_ms: 0,
-            last_input_tick: 0,
+            last_cursor_pos: None,
             offset_y: -PANEL_HEIGHT,
             slide_mode: SlideMode::Idle,
             slide_start_offset: -PANEL_HEIGHT,
@@ -314,17 +313,15 @@ pub fn reveal_panel(core: &mut AppCore, pinned: bool, peek_seconds: f32) {
     render_and_present(core);
 
     unsafe {
-        let (x, y) = core.panel.window_pixel_pos();
-        let (w, h) = core.panel.window_pixel_size();
         let _ = ShowWindow(core.panel.hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             core.panel.hwnd,
             HWND_TOPMOST,
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
 
@@ -459,23 +456,10 @@ fn on_hover_tick(core: &mut AppCore) {
     }
 
     if !core.panel.is_revealed {
-        // Low-overhead adaptive polling when hidden:
-        // If user hasn't moved mouse/keyboard at all since last tick, keep slow 250ms polling.
-        let mut lii = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        let input_changed = unsafe {
-            if GetLastInputInfo(&mut lii).as_bool() {
-                let changed = lii.dwTime != core.panel.last_input_tick;
-                core.panel.last_input_tick = lii.dwTime;
-                changed
-            } else {
-                true
-            }
-        };
+        let cursor_moved = core.panel.last_cursor_pos != Some((pos.x, pos.y));
+        core.panel.last_cursor_pos = Some((pos.x, pos.y));
 
-        if !input_changed && core.panel.hot_zone_since.is_none() {
+        if !cursor_moved && core.panel.hot_zone_since.is_none() {
             set_hover_timer_interval(&mut core.panel, 250);
             return;
         }
@@ -483,10 +467,11 @@ fn on_hover_tick(core: &mut AppCore) {
         core.panel.place_on_monitor(pos);
         let mon = core.panel.monitor_rect;
         let dist_from_top = (pos.y - mon.top).max(0);
+        let top_band = (5.0 * core.panel.dpi_scale()).round() as i32;
         let in_top_band = pos.x >= mon.left
             && pos.x <= mon.right
             && pos.y >= mon.top
-            && pos.y <= mon.top + 4;
+            && pos.y <= mon.top + top_band;
 
         if in_top_band {
             set_hover_timer_interval(&mut core.panel, 45);
@@ -499,7 +484,7 @@ fn on_hover_tick(core: &mut AppCore) {
             }
         } else {
             core.panel.hot_zone_since = None;
-            if !input_changed || dist_from_top > 120 {
+            if !cursor_moved || dist_from_top > 120 {
                 set_hover_timer_interval(&mut core.panel, 250);
             } else {
                 set_hover_timer_interval(&mut core.panel, 75);

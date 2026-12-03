@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -32,7 +32,9 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
     HGDIOBJ,
 };
-use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SetWindowPos, UpdateLayeredWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, ULW_ALPHA,
+};
 use windows::Win32::Foundation::HWND;
 
 use crate::layout::{
@@ -267,7 +269,7 @@ impl Renderer {
             let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
 
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -473,17 +475,14 @@ impl Renderer {
 
     pub fn move_layered(&self, hwnd: HWND, dst_x: i32, dst_y: i32) {
         unsafe {
-            let dst_pt = POINT { x: dst_x, y: dst_y };
-            let _ = UpdateLayeredWindow(
+            let _ = SetWindowPos(
                 hwnd,
-                None,
-                Some(&dst_pt),
-                None,
-                None,
-                None,
-                COLORREF(0),
-                None,
-                ULW_ALPHA,
+                HWND_TOPMOST,
+                dst_x,
+                dst_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
     }
@@ -1540,6 +1539,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         unsafe {
             CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn layered_window_move_updates_rect() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowRect, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap();
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                w!("STATIC"),
+                w!("ClipLineMoveTest"),
+                WS_POPUP,
+                0,
+                -360,
+                64,
+                64,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap();
+
+            let mut renderer = Renderer::new().unwrap();
+            renderer.ensure_surface(64, 64, 96.0).unwrap();
+            renderer.present_layered(hwnd, 0, -360);
+
+            let mut r1 = RECT::default();
+            GetWindowRect(hwnd, &mut r1).unwrap();
+            assert_eq!(r1.top, -360);
+
+            renderer.move_layered(hwnd, 0, 0);
+            let mut r2 = RECT::default();
+            GetWindowRect(hwnd, &mut r2).unwrap();
+            assert_eq!(r2.top, 0, "move_layered must relocate WS_EX_LAYERED window");
+
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

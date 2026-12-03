@@ -7,7 +7,8 @@ use windows::Win32::UI::Shell::{
     FO_DELETE, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, SW_SHOWNORMAL,
+    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GWL_STYLE, SW_SHOWNORMAL,
+    WS_CAPTION,
 };
 
 use crate::config::get_desktop_dir;
@@ -180,6 +181,10 @@ pub fn is_fullscreen_active(self_hwnd: HWND, monitor_rect: RECT) -> bool {
         }
         let mut rect = RECT::default();
         if GetWindowRect(fg, &mut rect).is_err() {
+            return false;
+        }
+        let style = GetWindowLongW(fg, GWL_STYLE);
+        if (style & WS_CAPTION.0 as i32) == WS_CAPTION.0 as i32 {
             return false;
         }
         rect.left <= monitor_rect.left
