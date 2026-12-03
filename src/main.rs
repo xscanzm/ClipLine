@@ -4,6 +4,7 @@ mod app;
 mod clipboard;
 mod config;
 mod drag_drop;
+mod icons;
 mod imaging;
 mod layout;
 mod model;

@@ -319,7 +319,7 @@ pub fn get_note_capsule_rects(item: &CardItem, card_rect: Rect) -> (Rect, Rect, 
         return (Rect::default(), Rect::default(), Rect::default());
     }
     let h = 28.0;
-    let w_copy = 118.0;
+    let w_copy = 116.0;
     let w_close = 24.0;
     let total_w = w_copy + w_close + 6.0;
     let x = card_rect.center_x() - total_w * 0.5;
@@ -336,8 +336,8 @@ pub fn get_shot_capsule_rects(selected_count: usize, width: f32) -> (Rect, Rect,
         return (Rect::default(), Rect::default(), Rect::default(), Rect::default());
     }
     let h = 32.0;
-    let w_copy = 124.0;
-    let w_stitch = 90.0;
+    let w_copy = 120.0;
+    let w_stitch = 86.0;
     let w_close = 28.0;
     let total_w = w_copy + w_stitch + w_close + 12.0;
     let x = (width - total_w) * 0.5;

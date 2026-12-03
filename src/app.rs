@@ -563,7 +563,7 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
             let _ = AppendMenuW(hmenu, flags, id, PCWSTR(w.as_ptr()));
         };
 
-        add(MF_STRING | MF_DISABLED | MF_GRAYED, 0, "📌 ClipLine (桌贴)");
+        add(MF_STRING | MF_DISABLED | MF_GRAYED, 0, "ClipLine (桌贴)");
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
         let toggle_lbl = if is_zh {
@@ -600,11 +600,19 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
         );
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(MF_STRING | MF_DISABLED | MF_GRAYED, 0, "👨‍💻 作者：周一");
-        add(MF_STRING, CMD_CONTACT, "📱 微信 & 小红书: xscanzm (点击复制)");
+        add(MF_STRING | MF_DISABLED | MF_GRAYED, 0, if is_zh { "作者：周一" } else { "Author: 周一" });
+        add(
+            MF_STRING,
+            CMD_CONTACT,
+            if is_zh {
+                "微信 & 小红书：xscanzm（点击复制）"
+            } else {
+                "WeChat & RED: xscanzm (Click to copy)"
+            },
+        );
         add(MF_STRING, CMD_ABOUT, if is_zh { "关于 ClipLine..." } else { "About ClipLine..." });
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(MF_STRING, CMD_QUIT, if is_zh { "🚪 退出 ClipLine" } else { "Quit ClipLine" });
+        add(MF_STRING, CMD_QUIT, if is_zh { "退出 ClipLine" } else { "Quit ClipLine" });
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);

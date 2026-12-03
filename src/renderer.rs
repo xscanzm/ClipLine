@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::Foundation::HWND;
 
+use crate::icons;
 use crate::layout::{
     compute_card_layouts, get_list_rect, get_note_capsule_rects, get_note_header_buttons,
     get_shot_capsule_rects, get_shot_check_rect, rope_y_at, sag_amount, CardLayout, HitPart,
@@ -137,9 +138,10 @@ impl Drop for LayeredSurface {
 
 pub struct TextFormats {
     pub hint: IDWriteTextFormat,
-    pub badge: IDWriteTextFormat,
-    pub capsule: IDWriteTextFormat,
+    pub badge_lead: IDWriteTextFormat,
+    pub capsule_lead: IDWriteTextFormat,
     pub btn: IDWriteTextFormat,
+    pub btn_lead: IDWriteTextFormat,
     pub row: IDWriteTextFormat,
     pub row_bold: IDWriteTextFormat,
     pub row_cop: IDWriteTextFormat,
@@ -167,6 +169,7 @@ impl Renderer {
                 &D2D1_STROKE_STYLE_PROPERTIES {
                     startCap: D2D1_CAP_STYLE_ROUND,
                     endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
                     ..Default::default()
                 },
                 None,
@@ -206,9 +209,10 @@ impl Renderer {
 
             let formats = TextFormats {
                 hint: make_fmt(10.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
-                badge: make_fmt(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
-                capsule: make_fmt(8.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
+                badge_lead: make_fmt(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
+                capsule_lead: make_fmt(8.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
                 btn: make_fmt(7.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
+                btn_lead: make_fmt(7.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
                 row: make_fmt(8.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
                 row_bold: make_fmt(8.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
                 row_cop: make_fmt(7.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
@@ -423,10 +427,12 @@ impl Renderer {
                 // 4. Global Screenshot Multi-select Capsule
                 if selected_shot_count > 0 {
                     paint_shot_capsule(
+                        &self.d2d_factory,
+                        &self.dwrite_factory,
                         rt,
                         solid,
                         &self.round_cap_style,
-                        &self.formats.capsule,
+                        &self.formats.capsule_lead,
                         selected_shot_count,
                         width_dip,
                         hovered_part,
@@ -663,6 +669,7 @@ unsafe fn paint_card(
     if item.is_note() {
         paint_sticky_note(
             d2d,
+            _dwrite,
             rt,
             solid,
             round_cap,
@@ -736,10 +743,8 @@ unsafe fn paint_card(
 
         let cx = cr.center_x();
         let cy = cr.center_y();
-        let r = 3.6;
         solid.SetColor(&col(40, 45, 55, 220));
-        rt.DrawLine(pt2(cx - r, cy - r), pt2(cx + r, cy + r), solid, 1.6, Some(round_cap));
-        rt.DrawLine(pt2(cx - r, cy + r), pt2(cx + r, cy - r), solid, 1.6, Some(round_cap));
+        icons::draw_icon_close(rt, solid, round_cap, cx, cy, 3.6, 1.6);
     }
 
     // E. Checkbox on Screenshot Card
@@ -773,10 +778,12 @@ unsafe fn paint_card(
         let (tot_nc, copy_nc, close_nc) = get_note_capsule_rects(item, card_rect);
         if tot_nc.is_valid() {
             paint_note_capsule(
+                d2d,
+                _dwrite,
                 rt,
                 solid,
                 round_cap,
-                &formats.capsule,
+                &formats.capsule_lead,
                 item,
                 tot_nc,
                 copy_nc,
@@ -793,41 +800,52 @@ unsafe fn paint_card(
             item.copied_row_alpha(now)
         };
         if badge_alpha > 0.01 {
-            let copied_text = if is_zh { "✓ 已复制" } else { "✓ Copied" };
+            let copied_text = if is_zh { "已复制" } else { "Copied" };
             let wtext = to_wide(copied_text);
-            let mut cw = 72.0;
-            if let Ok(tl) = _dwrite.CreateTextLayout(&wtext, &formats.badge, 300.0, 30.0) {
+            let icon_sz = 10.0;
+            let gap = 4.5;
+            let mut text_w = 38.0;
+            if let Ok(tl) = _dwrite.CreateTextLayout(&wtext, &formats.badge_lead, 300.0, 30.0) {
                 let mut m = Default::default();
                 if tl.GetMetrics(&mut m).is_ok() {
-                    cw = m.widthIncludingTrailingWhitespace + 24.0;
+                    text_w = m.widthIncludingTrailingWhitespace;
                 }
             }
+            let cw = icon_sz + gap + text_w + 22.0;
             let ch = 26.0;
             let cx = card_rect.center_x() - cw * 0.5;
             let cy = card_rect.bottom + 8.0;
             let badge_rect = Rect::from_xywh(cx, cy, cw, ch);
 
-            let a45 = (45.0 * badge_alpha) as u8;
+            let a_amb = (22.0 * badge_alpha) as u8;
+            let a_con = (24.0 * badge_alpha) as u8;
             let a252 = (252.0 * badge_alpha) as u8;
-            let a35 = (35.0 * badge_alpha) as u8;
+            let a24 = (24.0 * badge_alpha) as u8;
             let a255 = (255.0 * badge_alpha) as u8;
 
-            solid.SetColor(&col(0, 0, 0, a45));
-            rt.FillRoundedRectangle(&d2d_rrect(badge_rect.adjusted(0.0, 1.8, 0.0, 1.8), ch * 0.5), solid);
+            solid.SetColor(&col(0, 0, 0, a_amb));
+            rt.FillRoundedRectangle(&d2d_rrect(badge_rect.adjusted(0.0, 2.5, 0.0, 2.5), ch * 0.5), solid);
+            solid.SetColor(&col(0, 0, 0, a_con));
+            rt.FillRoundedRectangle(&d2d_rrect(badge_rect.adjusted(0.0, 1.0, 0.0, 1.0), ch * 0.5), solid);
 
             solid.SetColor(&col(255, 255, 255, a252));
             rt.FillRoundedRectangle(&d2d_rrect(badge_rect, ch * 0.5), solid);
-            solid.SetColor(&col(0, 0, 0, a35));
-            rt.DrawRoundedRectangle(&d2d_rrect(badge_rect, ch * 0.5), solid, 0.9, None);
+            solid.SetColor(&col(15, 23, 42, a24));
+            rt.DrawRoundedRectangle(&d2d_rrect(badge_rect, ch * 0.5), solid, 0.85, None);
 
-            solid.SetColor(&col(25, 125, 45, a255));
-            rt.DrawText(
-                &wtext,
-                &formats.badge,
-                &d2d_rect(badge_rect),
+            solid.SetColor(&col(22, 130, 58, a255));
+            draw_icon_text_centered(
+                _dwrite,
+                rt,
                 solid,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                Default::default(),
+                &formats.badge_lead,
+                badge_rect,
+                copied_text,
+                icon_sz,
+                gap,
+                |ix, iy| {
+                    icons::draw_icon_check(rt, solid, round_cap, ix, iy, icon_sz, 1.65);
+                },
             );
         }
     }
@@ -838,12 +856,68 @@ unsafe fn paint_card(
     rt.SetTransform(&Matrix3x2::identity());
 }
 
+unsafe fn paint_capsule_shell(
+    rt: &ID2D1DCRenderTarget,
+    solid: &ID2D1SolidColorBrush,
+    tot: Rect,
+) {
+    let rad = tot.height() * 0.5;
+    // Two-pass soft frosted-glass shadow
+    solid.SetColor(&col(0, 0, 0, 22));
+    rt.FillRoundedRectangle(&d2d_rrect(tot.adjusted(0.0, 3.0, 0.0, 3.0), rad), solid);
+    solid.SetColor(&col(0, 0, 0, 26));
+    rt.FillRoundedRectangle(&d2d_rrect(tot.adjusted(0.0, 1.0, 0.0, 1.0), rad), solid);
+
+    solid.SetColor(&col(255, 255, 255, 252));
+    rt.FillRoundedRectangle(&d2d_rrect(tot, rad), solid);
+    solid.SetColor(&col(15, 23, 42, 24));
+    rt.DrawRoundedRectangle(&d2d_rrect(tot, rad), solid, 0.85, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_icon_text_centered<F>(
+    dwrite: &IDWriteFactory,
+    rt: &ID2D1DCRenderTarget,
+    solid: &ID2D1SolidColorBrush,
+    fmt_lead: &IDWriteTextFormat,
+    bounds: Rect,
+    text: &str,
+    icon_size: f32,
+    gap: f32,
+    draw_icon: F,
+) where
+    F: FnOnce(f32, f32),
+{
+    let wtext = to_wide(text);
+    let Ok(tl) = dwrite.CreateTextLayout(&wtext, fmt_lead, bounds.width().max(240.0), bounds.height().max(24.0)) else {
+        return;
+    };
+    let mut metrics = Default::default();
+    if tl.GetMetrics(&mut metrics).is_err() {
+        return;
+    }
+    let text_w = metrics.widthIncludingTrailingWhitespace;
+    let total_w = icon_size + gap + text_w;
+    let start_x = bounds.center_x() - total_w * 0.5;
+    let cy = bounds.center_y();
+
+    draw_icon(start_x + icon_size * 0.5, cy);
+    rt.DrawTextLayout(
+        pt2(start_x + icon_size + gap, bounds.top),
+        &tl,
+        solid,
+        D2D1_DRAW_TEXT_OPTIONS_NONE,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn paint_note_capsule(
+    d2d: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
     rt: &ID2D1DCRenderTarget,
     solid: &ID2D1SolidColorBrush,
     round_cap: &ID2D1StrokeStyle,
-    fmt: &IDWriteTextFormat,
+    fmt_lead: &IDWriteTextFormat,
     item: &CardItem,
     tot: Rect,
     copy_rect: Rect,
@@ -853,20 +927,12 @@ unsafe fn paint_note_capsule(
     is_zh: bool,
 ) {
     let count = item.selected_snippet_ids.len();
-    let rad = tot.height() * 0.5;
-
-    solid.SetColor(&col(0, 0, 0, 42));
-    rt.FillRoundedRectangle(&d2d_rrect(tot.adjusted(0.0, 1.8, 0.0, 1.8), rad), solid);
-
-    solid.SetColor(&col(255, 255, 255, 252));
-    rt.FillRoundedRectangle(&d2d_rrect(tot, rad), solid);
-    solid.SetColor(&col(0, 0, 0, 30));
-    rt.DrawRoundedRectangle(&d2d_rrect(tot, rad), solid, 0.8, None);
+    paint_capsule_shell(rt, solid, tot);
 
     let same_card = hovered_id == Some(item.id.as_str());
     let is_copy_hov = same_card && hovered_part == Some(HitPart::NoteCapsuleCopy);
     if is_copy_hov {
-        solid.SetColor(&col(66, 133, 244, 25));
+        solid.SetColor(&col(59, 130, 246, 26));
         rt.FillRoundedRectangle(
             &d2d_rrect(copy_rect.adjusted(2.0, 2.0, -2.0, -2.0), (tot.height() - 4.0) * 0.5),
             solid,
@@ -874,28 +940,23 @@ unsafe fn paint_note_capsule(
     }
 
     let label = if is_zh {
-        format!("📋 复制所选 ({count})")
+        format!("复制所选 ({count})")
     } else {
-        format!("📋 Copy ({count})")
+        format!("Copy ({count})")
     };
-    let wlabel = to_wide(&label);
     solid.SetColor(&if is_copy_hov {
-        col(25, 110, 230, 255)
+        col(37, 99, 235, 255)
     } else {
-        col(35, 45, 60, 255)
+        col(30, 41, 59, 255)
     });
-    rt.DrawText(
-        &wlabel,
-        fmt,
-        &d2d_rect(copy_rect),
-        solid,
-        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-        Default::default(),
-    );
+    let icon_sz = 11.0;
+    draw_icon_text_centered(dwrite, rt, solid, fmt_lead, copy_rect, &label, icon_sz, 5.0, |ix, iy| {
+        icons::draw_icon_copy(d2d, rt, solid, round_cap, ix, iy, icon_sz);
+    });
 
     let sep_x = copy_rect.right + 2.0;
-    solid.SetColor(&col(0, 0, 0, 30));
-    rt.DrawLine(pt2(sep_x, tot.top + 5.0), pt2(sep_x, tot.bottom - 5.0), solid, 0.8, None);
+    solid.SetColor(&col(15, 23, 42, 24));
+    rt.DrawLine(pt2(sep_x, tot.top + 5.5), pt2(sep_x, tot.bottom - 5.5), solid, 0.85, None);
 
     let is_close_hov = same_card && hovered_part == Some(HitPart::NoteCapsuleClose);
     if is_close_hov {
@@ -911,24 +972,22 @@ unsafe fn paint_note_capsule(
         );
     }
 
-    let cx = close_rect.center_x();
-    let cy = close_rect.center_y();
-    let r = 3.2;
     solid.SetColor(&if is_close_hov {
         col(210, 50, 50, 255)
     } else {
         col(130, 135, 145, 255)
     });
-    rt.DrawLine(pt2(cx - r, cy - r), pt2(cx + r, cy + r), solid, 1.4, Some(round_cap));
-    rt.DrawLine(pt2(cx - r, cy + r), pt2(cx + r, cy - r), solid, 1.4, Some(round_cap));
+    icons::draw_icon_close(rt, solid, round_cap, close_rect.center_x(), close_rect.center_y(), 3.2, 1.4);
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn paint_shot_capsule(
+    d2d: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
     rt: &ID2D1DCRenderTarget,
     solid: &ID2D1SolidColorBrush,
     round_cap: &ID2D1StrokeStyle,
-    fmt: &IDWriteTextFormat,
+    fmt_lead: &IDWriteTextFormat,
     selected_count: usize,
     width: f32,
     hovered_part: Option<HitPart>,
@@ -938,73 +997,57 @@ unsafe fn paint_shot_capsule(
     if !tot.is_valid() {
         return;
     }
-    let rad = tot.height() * 0.5;
-
-    solid.SetColor(&col(0, 0, 0, 40));
-    rt.FillRoundedRectangle(&d2d_rrect(tot.adjusted(0.0, 2.5, 0.0, 2.5), rad), solid);
-
-    solid.SetColor(&col(255, 255, 255, 250));
-    rt.FillRoundedRectangle(&d2d_rrect(tot, rad), solid);
-    solid.SetColor(&col(0, 0, 0, 30));
-    rt.DrawRoundedRectangle(&d2d_rrect(tot, rad), solid, 0.9, None);
+    paint_capsule_shell(rt, solid, tot);
 
     let is_copy_hov = hovered_part == Some(HitPart::ShotCapsuleCopy);
     if is_copy_hov {
-        solid.SetColor(&col(66, 133, 244, 25));
+        solid.SetColor(&col(59, 130, 246, 26));
         rt.FillRoundedRectangle(
             &d2d_rrect(copy_rect.adjusted(2.0, 2.0, -2.0, -2.0), (tot.height() - 4.0) * 0.5),
             solid,
         );
     }
     let cp_txt = if is_zh {
-        format!("📋 批量复制 ({selected_count})")
+        format!("批量复制 ({selected_count})")
     } else {
-        format!("📋 Copy ({selected_count})")
+        format!("Copy ({selected_count})")
     };
     solid.SetColor(&if is_copy_hov {
-        col(25, 105, 225, 255)
+        col(37, 99, 235, 255)
     } else {
-        col(35, 45, 60, 255)
+        col(30, 41, 59, 255)
     });
-    rt.DrawText(
-        &to_wide(&cp_txt),
-        fmt,
-        &d2d_rect(copy_rect),
-        solid,
-        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-        Default::default(),
-    );
+    let cp_icon_sz = 11.5;
+    draw_icon_text_centered(dwrite, rt, solid, fmt_lead, copy_rect, &cp_txt, cp_icon_sz, 5.0, |ix, iy| {
+        icons::draw_icon_copy(d2d, rt, solid, round_cap, ix, iy, cp_icon_sz);
+    });
 
     let sep1_x = copy_rect.right + 3.0;
-    solid.SetColor(&col(0, 0, 0, 30));
-    rt.DrawLine(pt2(sep1_x, tot.top + 6.0), pt2(sep1_x, tot.bottom - 6.0), solid, 1.0, None);
+    solid.SetColor(&col(15, 23, 42, 24));
+    rt.DrawLine(pt2(sep1_x, tot.top + 6.5), pt2(sep1_x, tot.bottom - 6.5), solid, 0.9, None);
 
     let is_stitch_hov = hovered_part == Some(HitPart::ShotCapsuleStitch);
     if is_stitch_hov {
-        solid.SetColor(&col(66, 133, 244, 25));
+        solid.SetColor(&col(59, 130, 246, 26));
         rt.FillRoundedRectangle(
             &d2d_rrect(stitch_rect.adjusted(2.0, 2.0, -2.0, -2.0), (tot.height() - 4.0) * 0.5),
             solid,
         );
     }
-    let st_txt = if is_zh { "🖼️ 拼长图" } else { "🖼️ Stitch" };
+    let st_txt = if is_zh { "拼长图" } else { "Stitch" };
     solid.SetColor(&if is_stitch_hov {
-        col(25, 105, 225, 255)
+        col(37, 99, 235, 255)
     } else {
-        col(50, 60, 75, 255)
+        col(51, 65, 85, 255)
     });
-    rt.DrawText(
-        &to_wide(st_txt),
-        fmt,
-        &d2d_rect(stitch_rect),
-        solid,
-        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-        Default::default(),
-    );
+    let st_icon_sz = 11.5;
+    draw_icon_text_centered(dwrite, rt, solid, fmt_lead, stitch_rect, st_txt, st_icon_sz, 5.0, |ix, iy| {
+        icons::draw_icon_stitch(rt, solid, round_cap, ix, iy, st_icon_sz);
+    });
 
     let sep2_x = stitch_rect.right + 3.0;
-    solid.SetColor(&col(0, 0, 0, 30));
-    rt.DrawLine(pt2(sep2_x, tot.top + 6.0), pt2(sep2_x, tot.bottom - 6.0), solid, 1.0, None);
+    solid.SetColor(&col(15, 23, 42, 24));
+    rt.DrawLine(pt2(sep2_x, tot.top + 6.5), pt2(sep2_x, tot.bottom - 6.5), solid, 0.9, None);
 
     let is_close_hov = hovered_part == Some(HitPart::ShotCapsuleClose);
     if is_close_hov {
@@ -1020,21 +1063,18 @@ unsafe fn paint_shot_capsule(
         );
     }
 
-    let cx = close_rect.center_x();
-    let cy = close_rect.center_y();
-    let r = 3.6;
     solid.SetColor(&if is_close_hov {
         col(210, 50, 50, 255)
     } else {
         col(130, 135, 145, 255)
     });
-    rt.DrawLine(pt2(cx - r, cy - r), pt2(cx + r, cy + r), solid, 1.5, Some(round_cap));
-    rt.DrawLine(pt2(cx - r, cy + r), pt2(cx + r, cy - r), solid, 1.5, Some(round_cap));
+    icons::draw_icon_close(rt, solid, round_cap, close_rect.center_x(), close_rect.center_y(), 3.6, 1.5);
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn paint_sticky_note(
     d2d: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
     rt: &ID2D1DCRenderTarget,
     solid: &ID2D1SolidColorBrush,
     round_cap: &ID2D1StrokeStyle,
@@ -1090,22 +1130,24 @@ unsafe fn paint_sticky_note(
         solid.SetColor(&col_rgba(p.border));
         rt.DrawRoundedRectangle(&b1_rr, solid, 0.7, None);
 
-        let label = if !item.multi_select_mode {
-            if is_zh { "☑ 多选" } else { "☑ Select" }
-        } else if is_zh {
-            "全选"
-        } else {
-            "All"
-        };
         solid.SetColor(&col_rgba(p.text));
-        rt.DrawText(
-            &to_wide(label),
-            &formats.btn,
-            &d2d_rect(btn1),
-            solid,
-            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            Default::default(),
-        );
+        if !item.multi_select_mode {
+            let lbl = if is_zh { "多选" } else { "Select" };
+            let icon_sz = 8.5;
+            draw_icon_text_centered(dwrite, rt, solid, &formats.btn_lead, btn1, lbl, icon_sz, 3.5, |ix, iy| {
+                icons::draw_icon_check_square(rt, solid, round_cap, ix, iy, icon_sz);
+            });
+        } else {
+            let lbl = if is_zh { "全选" } else { "All" };
+            rt.DrawText(
+                &to_wide(lbl),
+                &formats.btn,
+                &d2d_rect(btn1),
+                solid,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                Default::default(),
+            );
+        }
     }
 
     if btn2.is_valid() {
@@ -1475,6 +1517,41 @@ mod tests {
         let out = std::env::temp_dir().join("clipline_preview.png");
         std::fs::write(&out, &png).unwrap();
         println!("Preview written to: {}", out.display());
+
+        // Also render 2x DPI (192 DPI) zoomed crop around capsules, badges & note buttons for crispness check
+        renderer.ensure_surface(1920 * 2, 360 * 2, 192.0).unwrap();
+        renderer
+            .render(&line, 0.0, true, Some(&line.screenshots[1].id), Some(HitPart::ShotCapsuleCopy), now)
+            .unwrap();
+        let (zw, zh, z_pbgra) = copy_surface_pbgra(&renderer).unwrap();
+        // Crop central region: x in [1250..2650], y in [0..720] -> 1400x720
+        let cx0 = 1200u32.min(zw);
+        let cw = 1500u32.min(zw - cx0);
+        let ch = zh;
+        let mut z_crop = vec![0u8; (cw * ch * 4) as usize];
+        for row in 0..ch {
+            for col_x in 0..cw {
+                let s_idx = ((row * zw + cx0 + col_x) * 4) as usize;
+                let d_idx = ((row * cw + col_x) * 4) as usize;
+                let b = z_pbgra[s_idx] as f32 / 255.0;
+                let g = z_pbgra[s_idx + 1] as f32 / 255.0;
+                let r = z_pbgra[s_idx + 2] as f32 / 255.0;
+                let a = z_pbgra[s_idx + 3] as f32 / 255.0;
+                // Light frosted backdrop to inspect white capsules & subtle shadows
+                let bg_b = 225.0 / 255.0;
+                let bg_g = 216.0 / 255.0;
+                let bg_r = 205.0 / 255.0;
+                z_crop[d_idx] = ((b + bg_b * (1.0 - a)) * 255.0).clamp(0.0, 255.0) as u8;
+                z_crop[d_idx + 1] = ((g + bg_g * (1.0 - a)) * 255.0).clamp(0.0, 255.0) as u8;
+                z_crop[d_idx + 2] = ((r + bg_r * (1.0 - a)) * 255.0).clamp(0.0, 255.0) as u8;
+                z_crop[d_idx + 3] = 255;
+            }
+        }
+        let z_png = encode_bgra_buffer_to_png(cw, ch, &z_crop).unwrap();
+        let z_out = std::env::temp_dir().join("clipline_preview_zoom.png");
+        std::fs::write(&z_out, &z_png).unwrap();
+        println!("Zoom preview written to: {}", z_out.display());
+
         unsafe {
             CoUninitialize();
         }
