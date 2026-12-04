@@ -162,21 +162,26 @@ impl LineState {
         }
     }
 
-    pub fn hang_screenshot(&mut self, path: PathBuf, thumb: ThumbBitmap, photo_w: f32, photo_h: f32) -> Option<String> {
+    pub fn hang_screenshot(&mut self, path: PathBuf, thumb: ThumbBitmap, photo_w: f32, photo_h: f32) -> (Option<String>, Vec<PathBuf>) {
         let norm = normalize_path_key(&path);
         if let Some(existing) = self.screenshots.iter().find(|s| {
             !s.falling && s.path.as_ref().map(|p| normalize_path_key(p) == norm).unwrap_or(false)
         }) {
-            return Some(existing.id.clone());
+            return (Some(existing.id.clone()), Vec::new());
         }
 
         let item = CardItem::new_screenshot(path, thumb, photo_w, photo_h);
         let id = item.id.clone();
         self.screenshots.insert(0, item);
+        let mut evicted = Vec::new();
         while self.screenshots.len() > self.max_screenshots {
-            self.screenshots.pop();
+            if let Some(popped) = self.screenshots.pop() {
+                if let Some(p) = popped.path {
+                    evicted.push(p);
+                }
+            }
         }
-        Some(id)
+        (Some(id), evicted)
     }
 
     pub fn update_screenshot_thumb(&mut self, path: &Path, thumb: ThumbBitmap, photo_w: f32, photo_h: f32) -> bool {
@@ -451,11 +456,21 @@ mod tests {
     fn screenshot_limit_and_mixed_ordering() {
         let mut line = LineState::default();
         line.hang_text("note A");
+        let mut evicted_all = Vec::new();
         for i in 0..12 {
             let p = PathBuf::from(format!(r"C:\tmp\shot_{i}.png"));
-            line.hang_screenshot(p, dummy_thumb(), 136.0, 100.0);
+            let (id, evicted) = line.hang_screenshot(p, dummy_thumb(), 136.0, 100.0);
+            assert!(id.is_some());
+            evicted_all.extend(evicted);
         }
         assert_eq!(line.screenshots.len(), 10);
+        assert_eq!(
+            evicted_all,
+            vec![
+                PathBuf::from(r"C:\tmp\shot_0.png"),
+                PathBuf::from(r"C:\tmp\shot_1.png")
+            ]
+        );
         let cards = line.visible_cards();
         assert_eq!(cards.len(), 11);
         assert!(!cards[0].is_note());

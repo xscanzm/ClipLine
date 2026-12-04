@@ -13,6 +13,7 @@ mod renderer;
 mod shell_ops;
 mod sound;
 mod state;
+mod toast;
 mod watcher;
 
 use std::fs::OpenOptions;

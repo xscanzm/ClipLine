@@ -292,6 +292,7 @@ pub fn render_and_present(core: &mut AppCore) {
 }
 
 pub fn reveal_panel(core: &mut AppCore, pinned: bool, peek_seconds: f32) {
+    crate::toast::dismiss_toast(core);
     let mut pt = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut pt);
@@ -1176,7 +1177,7 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
                 }
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                 if *in_inbox {
-                    add_item(CMD_SHOT_DISCARD, if is_zh { "丢弃" } else { "Discard" });
+                    add_item(CMD_SHOT_DISCARD, if is_zh { "删除" } else { "Delete" });
                 } else {
                     add_item(CMD_SHOT_DISCARD, if is_zh { "取下" } else { "Take down" });
                     add_item(CMD_SHOT_TRASH, if is_zh { "移至回收站" } else { "Move to Trash" });

@@ -1482,7 +1482,7 @@ mod tests {
 
         for (i, (r, g, b)) in [(50, 120, 220), (220, 95, 110), (45, 175, 130)].into_iter().enumerate() {
             let p = std::path::PathBuf::from(format!(r"C:\tmp\smoke_{i}.png"));
-            line.hang_screenshot(p, make_sample_thumb(r, g, b), 136.0, 92.0);
+            let _ = line.hang_screenshot(p, make_sample_thumb(r, g, b), 136.0, 92.0);
         }
         for s in &mut line.screenshots {
             s.swing = 0.0;
@@ -1583,7 +1583,7 @@ mod tests {
 
         let mut line = LineState::default();
         for p in &paths {
-            line.hang_screenshot(p.clone(), thumb0.clone(), pw0, ph0);
+            let _ = line.hang_screenshot(p.clone(), thumb0.clone(), pw0, ph0);
         }
         for i in 0..20 {
             line.hang_text(&format!("Sample snippet #{i} https://example.com/path/{i}"));

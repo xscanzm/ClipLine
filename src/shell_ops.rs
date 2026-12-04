@@ -193,3 +193,22 @@ pub fn is_fullscreen_active(self_hwnd: HWND, monitor_rect: RECT) -> bool {
             && rect.bottom >= monitor_rect.bottom
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycle_bin_removes_file_from_folder() {
+        let dir = std::env::temp_dir().join(format!("clipline_recycle_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("obsolete_shot.png");
+        std::fs::write(&file, b"dummy").unwrap();
+        assert!(file.exists());
+
+        assert!(send_to_recycle_bin(&file));
+        assert!(!file.exists(), "file must be removed from folder after trashing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

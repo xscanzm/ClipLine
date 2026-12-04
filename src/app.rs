@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -39,7 +38,8 @@ use crate::panel::{
 use crate::renderer::Renderer;
 use crate::shell_ops;
 use crate::sound;
-use crate::state::LineState;
+use crate::state::{normalize_path_key, LineState};
+use crate::toast::{self, ToastState};
 use crate::watcher::{WatcherHandle, WorkerBridge, WorkerEvent, WM_APP_WORKER_EVENT};
 
 pub const HOTKEY_TOGGLE: i32 = 1001;
@@ -55,6 +55,7 @@ pub struct AppCore {
     pub state: LineState,
     pub renderer: Renderer,
     pub panel: PanelState,
+    pub toast: ToastState,
     pub msg_hwnd: HWND,
     pub tray_icon: HICON,
     pub taskbar_created_msg: u32,
@@ -207,13 +208,14 @@ impl AppCore {
         }
         if self.is_card_in_inbox(card_id) {
             if let Some(p) = self.state.find_card(card_id).and_then(|c| c.path.clone()) {
-                if shell_ops::send_to_recycle_bin(&p) {
-                    if !quietly {
-                        sound::play_trash(self.config.data.sound_on);
-                    }
-                    self.drop_card_only(card_id, true);
+                if p.exists() {
+                    let _ = shell_ops::send_to_recycle_bin(&p);
                 }
             }
+            if !quietly {
+                sound::play_trash(self.config.data.sound_on);
+            }
+            self.drop_card_only(card_id, true);
         } else {
             self.drop_card_only(card_id, quietly);
         }
@@ -255,19 +257,35 @@ impl AppCore {
     }
 
     pub fn clear_all_cards(&mut self) {
-        if self.state.live_count() == 0 {
-            return;
-        }
         let inbox = get_inbox_dir();
-        let inbox_paths: Vec<PathBuf> = self
+        let mut seen = std::collections::HashSet::new();
+        let mut to_recycle = Vec::new();
+
+        for p in self
             .state
             .screenshots
             .iter()
             .filter(|s| !s.falling)
-            .filter_map(|s| s.path.clone())
+            .filter_map(|s| s.path.as_ref())
             .filter(|p| shell_ops::is_in_inbox(p, &inbox))
-            .collect();
-        for p in inbox_paths {
+        {
+            if seen.insert(normalize_path_key(p)) && p.exists() {
+                to_recycle.push(p.clone());
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(&inbox) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() && clipboard::is_image_path(&p) && seen.insert(normalize_path_key(&p)) {
+                    to_recycle.push(p);
+                }
+            }
+        }
+
+        if self.state.live_count() == 0 && to_recycle.is_empty() {
+            return;
+        }
+        for p in to_recycle {
             let _ = shell_ops::send_to_recycle_bin(&p);
         }
         self.state.clear_all();
@@ -289,6 +307,7 @@ pub fn run_application() -> windows::core::Result<()> {
 
     let renderer = Renderer::new()?;
     let panel = PanelState::new();
+    let toast = ToastState::new(&renderer.dwrite_factory)?;
 
     let core = AppCore {
         config,
@@ -296,6 +315,7 @@ pub fn run_application() -> windows::core::Result<()> {
         state,
         renderer,
         panel,
+        toast,
         msg_hwnd: HWND::default(),
         tray_icon: HICON::default(),
         taskbar_created_msg: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
@@ -335,6 +355,7 @@ pub fn run_application() -> windows::core::Result<()> {
         )?;
 
         let panel_hwnd = register_and_create_panel(core_ptr)?;
+        let toast_hwnd = toast::register_and_create_toast(core_ptr)?;
         #[allow(clippy::manual_dangling_ptr)]
         const ICON_RES_ID: PCWSTR = PCWSTR(1usize as *const u16);
         let tray_icon = LoadIconW(hinst, ICON_RES_ID)
@@ -345,6 +366,7 @@ pub fn run_application() -> windows::core::Result<()> {
             let mut core_ref = (&*core_ptr).borrow_mut();
             core_ref.msg_hwnd = msg_hwnd;
             core_ref.panel.hwnd = panel_hwnd;
+            core_ref.toast.hwnd = toast_hwnd;
             core_ref.tray_icon = tray_icon;
 
             let mut pt = POINT::default();
@@ -467,10 +489,16 @@ fn handle_clipboard_update(core: &mut AppCore) {
                 .unwrap_or(false);
             if !is_dup && core.state.hang_text(&text).is_some() {
                 core.save_state();
+                sound::play_tink(core.config.data.sound_on);
                 if core.panel.is_revealed {
                     clamp_panel_scroll(core);
                     render_and_present(core);
                     ensure_anim_running(&mut core.panel);
+                } else {
+                    core.toast.place_on_cursor_monitor();
+                    if !shell_ops::is_fullscreen_active(core.panel.hwnd, core.toast.monitor_rect) {
+                        toast::show_toast(core, &text);
+                    }
                 }
             }
         }
@@ -490,7 +518,16 @@ fn handle_worker_events(core: &mut AppCore) {
                 photo_w,
                 photo_h,
             } => {
-                if core.state.hang_screenshot(path, thumb, photo_w, photo_h).is_some() {
+                let (hung_id, evicted) = core.state.hang_screenshot(path, thumb, photo_w, photo_h);
+                if !evicted.is_empty() {
+                    let inbox = get_inbox_dir();
+                    for ep in evicted {
+                        if shell_ops::is_in_inbox(&ep, &inbox) && ep.exists() {
+                            let _ = shell_ops::send_to_recycle_bin(&ep);
+                        }
+                    }
+                }
+                if hung_id.is_some() {
                     core.save_state();
                     sound::play_tink(core.config.data.sound_on);
                     reveal_panel(core, false, 3.5);
@@ -737,7 +774,11 @@ fn quit_app(core: &mut AppCore) {
         w.shutdown();
     }
     core.renderer.release_surface();
+    core.toast.release_surface();
     unsafe {
+        if !core.toast.hwnd.0.is_null() {
+            let _ = DestroyWindow(core.toast.hwnd);
+        }
         if !core.panel.hwnd.0.is_null() {
             let _ = DestroyWindow(core.panel.hwnd);
         }
