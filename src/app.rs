@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use windows::core::{w, PCWSTR};
@@ -49,6 +50,16 @@ pub const HOTKEY_ESC_SEL: i32 = 1003;
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const TRAY_UID: u32 = 1;
 
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+pub enum MarkupAction {
+    OpenUrl(String),
+    EditImage {
+        path: PathBuf,
+        worker: Option<WorkerBridge>,
+    },
+}
+
 pub struct AppCore {
     pub config: Config,
     pub inbox_mode_flag: Arc<AtomicBool>,
@@ -58,7 +69,6 @@ pub struct AppCore {
     pub toast: ToastState,
     pub msg_hwnd: HWND,
     pub tray_icon: HICON,
-    pub taskbar_created_msg: u32,
     pub last_self_seq: u32,
     pub worker: Option<WorkerBridge>,
     pub watcher: Option<WatcherHandle>,
@@ -200,6 +210,17 @@ impl AppCore {
         }
     }
 
+    pub fn recycle_paths(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(w) = &self.worker {
+            w.recycle_files(paths);
+        } else {
+            shell_ops::recycle_files_async(paths);
+        }
+    }
+
     pub fn discard_card(&mut self, card_id: &str, quietly: bool) {
         let is_note = self.state.find_card(card_id).map(|c| c.is_note()).unwrap_or(false);
         if is_note {
@@ -209,7 +230,7 @@ impl AppCore {
         if self.is_card_in_inbox(card_id) {
             if let Some(p) = self.state.find_card(card_id).and_then(|c| c.path.clone()) {
                 if p.exists() {
-                    let _ = shell_ops::send_to_recycle_bin(&p);
+                    self.recycle_paths(vec![p]);
                 }
             }
             if !quietly {
@@ -221,24 +242,23 @@ impl AppCore {
         }
     }
 
-    pub fn markup_card(&mut self, card_id: &str) {
-        let Some(card) = self.state.find_card(card_id) else {
-            return;
-        };
+    pub fn prepare_markup_action(&self, card_id: &str) -> Option<MarkupAction> {
+        let card = self.state.find_card(card_id)?;
         if card.is_note() {
-            if let Some(first) = card.snippets.first() {
-                if first.is_url {
-                    shell_ops::open_url(&first.text);
-                }
+            let first = card.snippets.first()?;
+            if first.is_url {
+                return Some(MarkupAction::OpenUrl(first.text.clone()));
             }
-            return;
+            return None;
         }
-        if let Some(p) = card.path.clone() {
-            if p.exists() && shell_ops::open_for_markup(&p) {
-                if let Some(w) = &self.worker {
-                    w.watch_markup(p);
-                }
-            }
+        let p = card.path.clone()?;
+        if p.exists() {
+            Some(MarkupAction::EditImage {
+                path: p,
+                worker: self.worker.clone(),
+            })
+        } else {
+            None
         }
     }
 
@@ -285,9 +305,7 @@ impl AppCore {
         if self.state.live_count() == 0 && to_recycle.is_empty() {
             return;
         }
-        for p in to_recycle {
-            let _ = shell_ops::send_to_recycle_bin(&p);
-        }
+        self.recycle_paths(to_recycle);
         self.state.clear_all();
         sound::play_pop(self.config.data.sound_on);
         self.save_state();
@@ -318,7 +336,6 @@ pub fn run_application() -> windows::core::Result<()> {
         toast,
         msg_hwnd: HWND::default(),
         tray_icon: HICON::default(),
-        taskbar_created_msg: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         last_self_seq: clipboard::current_sequence_number(),
         worker: None,
         watcher: None,
@@ -328,6 +345,7 @@ pub fn run_application() -> windows::core::Result<()> {
     let core_ptr = Box::into_raw(Box::new(RefCell::new(core)));
 
     unsafe {
+        TASKBAR_CREATED_MSG.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         let hinst = GetModuleHandleW(None)?;
         let msg_class = w!("ClipLineMsgClass");
         let wc = WNDCLASSEXW {
@@ -363,7 +381,9 @@ pub fn run_application() -> windows::core::Result<()> {
             .unwrap_or_default();
 
         {
-            let mut core_ref = (&*core_ptr).borrow_mut();
+            let mut core_ref = (&*core_ptr)
+                .try_borrow_mut()
+                .expect("AppCore unborrowed during startup");
             core_ref.msg_hwnd = msg_hwnd;
             core_ref.panel.hwnd = panel_hwnd;
             core_ref.toast.hwnd = toast_hwnd;
@@ -382,7 +402,6 @@ pub fn run_application() -> windows::core::Result<()> {
             core_ref.worker = Some(watcher.bridge.clone());
             core_ref.watcher = Some(watcher);
 
-            add_tray_icon(&core_ref);
             let _ = RegisterHotKey(msg_hwnd, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT, 0x54);
             let _ = AddClipboardFormatListener(msg_hwnd);
             set_hover_timer_interval(&mut core_ref.panel, 250);
@@ -391,6 +410,7 @@ pub fn run_application() -> windows::core::Result<()> {
                 SetTimer(panel_hwnd, ID_TIMER_STARTUP_PEEK, 600, None);
             }
         }
+        add_tray_icon(msg_hwnd, tray_icon);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -398,8 +418,7 @@ pub fn run_application() -> windows::core::Result<()> {
             DispatchMessageW(&msg);
         }
 
-        let boxed = Box::from_raw(core_ptr);
-        let mut final_core = boxed.borrow_mut();
+        let mut final_core = Box::from_raw(core_ptr).into_inner();
         if let Some(mut w) = final_core.watcher.take() {
             w.shutdown();
         }
@@ -418,34 +437,34 @@ fn fill_wide_buf(dst: &mut [u16], text: &str) {
     }
 }
 
-unsafe fn add_tray_icon(core: &AppCore) {
+unsafe fn add_tray_icon(msg_hwnd: HWND, tray_icon: HICON) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: core.msg_hwnd,
+        hWnd: msg_hwnd,
         uID: TRAY_UID,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_TRAY_CALLBACK,
-        hIcon: core.tray_icon,
+        hIcon: tray_icon,
         ..Default::default()
     };
     fill_wide_buf(&mut nid.szTip, "ClipLine · 桌贴");
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
-unsafe fn remove_tray_icon(core: &AppCore) {
+unsafe fn remove_tray_icon(msg_hwnd: HWND) {
     let nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: core.msg_hwnd,
+        hWnd: msg_hwnd,
         uID: TRAY_UID,
         ..Default::default()
     };
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-unsafe fn show_tray_balloon(core: &AppCore, title: &str, body: &str) {
+unsafe fn show_tray_balloon(msg_hwnd: HWND, title: &str, body: &str) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: core.msg_hwnd,
+        hWnd: msg_hwnd,
         uID: TRAY_UID,
         uFlags: NIF_INFO,
         dwInfoFlags: NIIF_INFO,
@@ -521,11 +540,11 @@ fn handle_worker_events(core: &mut AppCore) {
                 let (hung_id, evicted) = core.state.hang_screenshot(path, thumb, photo_w, photo_h);
                 if !evicted.is_empty() {
                     let inbox = get_inbox_dir();
-                    for ep in evicted {
-                        if shell_ops::is_in_inbox(&ep, &inbox) && ep.exists() {
-                            let _ = shell_ops::send_to_recycle_bin(&ep);
-                        }
-                    }
+                    let evict_paths: Vec<PathBuf> = evicted
+                        .into_iter()
+                        .filter(|ep| shell_ops::is_in_inbox(ep, &inbox) && ep.exists())
+                        .collect();
+                    core.recycle_paths(evict_paths);
                 }
                 if hung_id.is_some() {
                     core.save_state();
@@ -568,7 +587,9 @@ fn handle_worker_events(core: &mut AppCore) {
 
 fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
     let (is_zh, is_revealed, has_items, startup, inbox_mode, watch_clip, sound_on) = {
-        let core = core_cell.borrow();
+        let Ok(core) = core_cell.try_borrow() else {
+            return;
+        };
         (
             core.config.is_zh(),
             core.panel.is_revealed,
@@ -669,53 +690,65 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
 
     match cmd {
         CMD_TOGGLE => {
-            let mut core = core_cell.borrow_mut();
-            toggle_panel(&mut core);
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                toggle_panel(&mut core);
+            }
         }
         CMD_CLEAR => {
-            let mut core = core_cell.borrow_mut();
-            core.clear_all_cards();
-            if core.panel.is_revealed {
-                render_and_present(&mut core);
-                ensure_anim_running(&mut core.panel);
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                core.clear_all_cards();
+                if core.panel.is_revealed {
+                    render_and_present(&mut core);
+                    ensure_anim_running(&mut core.panel);
+                }
             }
         }
         CMD_STARTUP => {
-            let mut core = core_cell.borrow_mut();
-            let curr = core.config.is_launch_at_login();
-            core.config.set_launch_at_login(!curr);
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                let curr = core.config.is_launch_at_login();
+                core.config.set_launch_at_login(!curr);
+            }
         }
         CMD_INBOX => {
-            let mut core = core_cell.borrow_mut();
-            let next = !core.config.data.inbox_mode;
-            core.config.data.inbox_mode = next;
-            core.inbox_mode_flag.store(next, Ordering::Relaxed);
-            core.config.save();
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                let next = !core.config.data.inbox_mode;
+                core.config.data.inbox_mode = next;
+                core.inbox_mode_flag.store(next, Ordering::Relaxed);
+                core.config.save();
+            }
         }
         CMD_CLIP => {
-            let mut core = core_cell.borrow_mut();
-            core.config.data.watch_clipboard = !core.config.data.watch_clipboard;
-            core.config.save();
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                core.config.data.watch_clipboard = !core.config.data.watch_clipboard;
+                core.config.save();
+            }
         }
         CMD_SOUND => {
-            let mut core = core_cell.borrow_mut();
-            core.config.data.sound_on = !core.config.data.sound_on;
-            core.config.save();
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                core.config.data.sound_on = !core.config.data.sound_on;
+                core.config.save();
+            }
         }
         CMD_OPEN_DIR => {
             shell_ops::open_file(&get_inbox_dir());
         }
         CMD_CONTACT => {
-            let mut core = core_cell.borrow_mut();
-            if let Some(seq) = clipboard::copy_text(core.msg_hwnd, "xscanzm") {
-                core.last_self_seq = seq;
-            }
-            unsafe {
-                show_tray_balloon(
-                    &core,
-                    "已复制作者联系方式",
-                    "已将微信号/小红书号 [xscanzm] 复制到剪贴板！",
-                );
+            let copied = if let Ok(mut core) = core_cell.try_borrow_mut() {
+                if let Some(seq) = clipboard::copy_text(core.msg_hwnd, "xscanzm") {
+                    core.last_self_seq = seq;
+                }
+                true
+            } else {
+                false
+            };
+            if copied {
+                unsafe {
+                    show_tray_balloon(
+                        msg_hwnd,
+                        "已复制作者联系方式",
+                        "已将微信号/小红书号 [xscanzm] 复制到剪贴板！",
+                    );
+                }
             }
         }
         CMD_ABOUT => {
@@ -751,39 +784,47 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
             }
         }
         CMD_QUIT => {
-            let mut core = core_cell.borrow_mut();
-            quit_app(&mut core);
+            quit_app(core_cell);
         }
         _ => {}
     }
 }
 
-fn quit_app(core: &mut AppCore) {
-    if core.quitting {
-        return;
-    }
-    core.quitting = true;
+fn quit_app(core_cell: &RefCell<AppCore>) {
+    let (msg_hwnd, panel_hwnd, toast_hwnd, watcher) = {
+        let Ok(mut core) = core_cell.try_borrow_mut() else {
+            return;
+        };
+        if core.quitting {
+            return;
+        }
+        core.quitting = true;
+        unsafe {
+            let _ = UnregisterHotKey(core.msg_hwnd, HOTKEY_TOGGLE);
+            let _ = UnregisterHotKey(core.msg_hwnd, HOTKEY_COPY_SEL);
+            let _ = UnregisterHotKey(core.msg_hwnd, HOTKEY_ESC_SEL);
+            let _ = RemoveClipboardFormatListener(core.msg_hwnd);
+        }
+        core.renderer.release_surface();
+        core.toast.release_surface();
+        (core.msg_hwnd, core.panel.hwnd, core.toast.hwnd, core.watcher.take())
+    };
+
     unsafe {
-        let _ = UnregisterHotKey(core.msg_hwnd, HOTKEY_TOGGLE);
-        let _ = UnregisterHotKey(core.msg_hwnd, HOTKEY_COPY_SEL);
-        let _ = UnregisterHotKey(core.msg_hwnd, HOTKEY_ESC_SEL);
-        let _ = RemoveClipboardFormatListener(core.msg_hwnd);
-        remove_tray_icon(core);
+        remove_tray_icon(msg_hwnd);
     }
-    if let Some(mut w) = core.watcher.take() {
+    if let Some(mut w) = watcher {
         w.shutdown();
     }
-    core.renderer.release_surface();
-    core.toast.release_surface();
     unsafe {
-        if !core.toast.hwnd.0.is_null() {
-            let _ = DestroyWindow(core.toast.hwnd);
+        if !toast_hwnd.0.is_null() {
+            let _ = DestroyWindow(toast_hwnd);
         }
-        if !core.panel.hwnd.0.is_null() {
-            let _ = DestroyWindow(core.panel.hwnd);
+        if !panel_hwnd.0.is_null() {
+            let _ = DestroyWindow(panel_hwnd);
         }
-        if !core.msg_hwnd.0.is_null() {
-            let _ = DestroyWindow(core.msg_hwnd);
+        if !msg_hwnd.0.is_null() {
+            let _ = DestroyWindow(msg_hwnd);
         }
         PostQuitMessage(0);
     }
@@ -807,56 +848,66 @@ pub unsafe extern "system" fn msg_wnd_proc(
     }
     let core_cell = &*ptr;
 
-    let taskbar_msg = core_cell.borrow().taskbar_created_msg;
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if taskbar_msg != 0 && msg == taskbar_msg {
-        let core = core_cell.borrow();
-        add_tray_icon(&core);
+        if let Some(tray_icon) = core_cell.try_borrow().ok().map(|c| c.tray_icon) {
+            add_tray_icon(hwnd, tray_icon);
+        }
         return LRESULT(0);
     }
 
     match msg {
         WM_CLIPBOARDUPDATE => {
-            let mut core = core_cell.borrow_mut();
-            handle_clipboard_update(&mut core);
+            match core_cell.try_borrow_mut() {
+                Ok(mut core) => handle_clipboard_update(&mut core),
+                Err(_) => {
+                    let _ = PostMessageW(hwnd, WM_CLIPBOARDUPDATE, wparam, lparam);
+                }
+            }
             LRESULT(0)
         }
 
         WM_APP_WORKER_EVENT => {
-            let mut core = core_cell.borrow_mut();
-            handle_worker_events(&mut core);
+            match core_cell.try_borrow_mut() {
+                Ok(mut core) => handle_worker_events(&mut core),
+                Err(_) => {
+                    let _ = PostMessageW(hwnd, WM_APP_WORKER_EVENT, wparam, lparam);
+                }
+            }
             LRESULT(0)
         }
 
         WM_HOTKEY => {
-            let mut core = core_cell.borrow_mut();
-            match wparam.0 as i32 {
-                HOTKEY_TOGGLE => toggle_panel(&mut core),
-                HOTKEY_COPY_SEL => {
-                    if core.panel.is_revealed {
-                        let note_id = [core.state.note_card_1.id.clone(), core.state.note_card_2.id.clone()]
-                            .into_iter()
-                            .find(|id| {
-                                core.state
-                                    .find_card(id)
-                                    .map(|c| !c.selected_snippet_ids.is_empty())
-                                    .unwrap_or(false)
-                            });
-                        if let Some(nid) = note_id {
-                            core.copy_selected_snippets(&nid);
-                        } else if core.state.get_selected_screenshot_count() > 0 {
-                            core.copy_selected_screenshots();
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                match wparam.0 as i32 {
+                    HOTKEY_TOGGLE => toggle_panel(&mut core),
+                    HOTKEY_COPY_SEL => {
+                        if core.panel.is_revealed {
+                            let note_id = [core.state.note_card_1.id.clone(), core.state.note_card_2.id.clone()]
+                                .into_iter()
+                                .find(|id| {
+                                    core.state
+                                        .find_card(id)
+                                        .map(|c| !c.selected_snippet_ids.is_empty())
+                                        .unwrap_or(false)
+                                });
+                            if let Some(nid) = note_id {
+                                core.copy_selected_snippets(&nid);
+                            } else if core.state.get_selected_screenshot_count() > 0 {
+                                core.copy_selected_screenshots();
+                            }
+                            render_and_present(&mut core);
+                            ensure_anim_running(&mut core.panel);
+                            sync_selection_hotkeys(&mut core);
                         }
+                    }
+                    HOTKEY_ESC_SEL if core.panel.is_revealed && core.state.has_any_selection() => {
+                        core.state.clear_all_selections();
                         render_and_present(&mut core);
-                        ensure_anim_running(&mut core.panel);
                         sync_selection_hotkeys(&mut core);
                     }
+                    _ => {}
                 }
-                HOTKEY_ESC_SEL if core.panel.is_revealed && core.state.has_any_selection() => {
-                    core.state.clear_all_selections();
-                    render_and_present(&mut core);
-                    sync_selection_hotkeys(&mut core);
-                }
-                _ => {}
             }
             LRESULT(0)
         }
@@ -865,8 +916,9 @@ pub unsafe extern "system" fn msg_wnd_proc(
             let ev = lparam.0 as u32;
             match ev {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                    let mut core = core_cell.borrow_mut();
-                    toggle_panel(&mut core);
+                    if let Ok(mut core) = core_cell.try_borrow_mut() {
+                        toggle_panel(&mut core);
+                    }
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     show_tray_menu(core_cell, hwnd);
@@ -877,5 +929,168 @@ pub unsafe extern "system" fn msg_wnd_proc(
         }
 
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panel::{
+        ID_TIMER_ANIM, ID_TIMER_GUST, ID_TIMER_HOVER, ID_TIMER_LONG_PRESS, ID_TIMER_STARTUP_PEEK,
+    };
+    use crate::toast::{ID_TOAST_ANIM, ID_TOAST_EXPAND, ID_TOAST_HOLD};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, ShowWindow, HTTRANSPARENT, SW_HIDE, SW_SHOWNOACTIVATE, WM_LBUTTONDOWN,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER,
+    };
+
+    #[test]
+    fn wnd_procs_survive_reentrant_messages_while_core_mutably_borrowed() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "clipline_reentrancy_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let cfg_file = temp_dir.join("settings.json");
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let config = Config::load_from_file(temp_dir.clone(), cfg_file);
+            let inbox_mode_flag = Arc::new(AtomicBool::new(config.data.inbox_mode));
+            let state = LineState::new(config.data.max_screenshots);
+            let renderer = Renderer::new().unwrap();
+            let panel = PanelState::new();
+            let toast = ToastState::new(&renderer.dwrite_factory).unwrap();
+
+            let core = AppCore {
+                config,
+                inbox_mode_flag,
+                state,
+                renderer,
+                panel,
+                toast,
+                msg_hwnd: HWND::default(),
+                tray_icon: HICON::default(),
+                last_self_seq: 0,
+                worker: None,
+                watcher: None,
+                quitting: false,
+            };
+
+            let core_ptr = Box::into_raw(Box::new(RefCell::new(core)));
+            let hinst = GetModuleHandleW(None).unwrap();
+            let msg_class = w!("ClipLineTestMsgClass");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(msg_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: msg_class,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Relaxed);
+
+            let msg_hwnd = CreateWindowExW(
+                Default::default(),
+                msg_class,
+                w!("ClipLineTestMsg"),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                Some(core_ptr as *const std::ffi::c_void),
+            )
+            .unwrap();
+            let panel_hwnd = register_and_create_panel(core_ptr).unwrap();
+            let toast_hwnd = toast::register_and_create_toast(core_ptr).unwrap();
+
+            // Simulate nested Win32/COM message loop re-entering all 3 windows while AppCore is mutably borrowed.
+            let guard = (&*core_ptr).try_borrow_mut().unwrap();
+
+            let ht = SendMessageW(panel_hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(0));
+            assert_eq!(ht, LRESULT(HTTRANSPARENT as isize));
+            let _ = SendMessageW(panel_hwnd, WM_SETCURSOR, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(panel_hwnd, WM_MOUSEMOVE, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(panel_hwnd, 0x02A3, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(panel_hwnd, WM_LBUTTONDOWN, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(panel_hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(panel_hwnd, WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(panel_hwnd, WM_RBUTTONUP, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(panel_hwnd, WM_MOUSEWHEEL, WPARAM(120 << 16), LPARAM(0));
+            for tid in [
+                ID_TIMER_ANIM,
+                ID_TIMER_HOVER,
+                ID_TIMER_GUST,
+                ID_TIMER_LONG_PRESS,
+                ID_TIMER_STARTUP_PEEK,
+            ] {
+                let _ = SendMessageW(panel_hwnd, WM_TIMER, WPARAM(tid), LPARAM(0));
+            }
+            let _ = ShowWindow(panel_hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(panel_hwnd, SW_HIDE);
+
+            let _ = SendMessageW(msg_hwnd, WM_CLIPBOARDUPDATE, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(msg_hwnd, WM_APP_WORKER_EVENT, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(msg_hwnd, WM_HOTKEY, WPARAM(HOTKEY_TOGGLE as usize), LPARAM(0));
+            let _ = SendMessageW(msg_hwnd, WM_TRAY_CALLBACK, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+            if taskbar_msg != 0 {
+                let _ = SendMessageW(msg_hwnd, taskbar_msg, WPARAM(0), LPARAM(0));
+            }
+            let _ = SendMessageW(msg_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+
+            let _ = SendMessageW(toast_hwnd, WM_SETCURSOR, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(toast_hwnd, WM_MOUSEMOVE, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(toast_hwnd, 0x02A3, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(toast_hwnd, WM_LBUTTONDOWN, WPARAM(0), LPARAM(0));
+            for tid in [ID_TOAST_ANIM, ID_TOAST_HOLD, ID_TOAST_EXPAND] {
+                let _ = SendMessageW(toast_hwnd, WM_TIMER, WPARAM(tid), LPARAM(0));
+            }
+            let _ = ShowWindow(toast_hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(toast_hwnd, SW_HIDE);
+
+            let _ = DestroyWindow(toast_hwnd);
+            let _ = DestroyWindow(panel_hwnd);
+            let _ = DestroyWindow(msg_hwnd);
+
+            drop(guard);
+            drop(Box::from_raw(core_ptr));
+            CoUninitialize();
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn ui_modules_forbid_panicking_borrows_and_ui_thread_recycle_bin() {
+        let modules = [
+            ("src/app.rs", include_str!("app.rs")),
+            ("src/panel.rs", include_str!("panel.rs")),
+            ("src/toast.rs", include_str!("toast.rs")),
+        ];
+
+        for (name, src) in modules {
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+            for (idx, line) in prod.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                assert!(
+                    !code.contains(".borrow(") && !code.contains(".borrow_mut("),
+                    "{name}:{} calls RefCell::borrow()/borrow_mut(). Do not call RefCell::borrow()/borrow_mut() in Win32 UI modules — nested Win32/COM message pumps will panic! Use try_borrow()/try_borrow_mut() instead.",
+                    idx + 1
+                );
+                assert!(
+                    !code.contains("send_to_recycle_bin("),
+                    "{name}:{} calls send_to_recycle_bin(). Do not call shell_ops::send_to_recycle_bin() on the UI thread — SHFileOperationW pumps a nested Win32 message loop! Queue paths via AppCore::recycle_paths() -> WorkerTask::RecycleFiles instead.",
+                    idx + 1
+                );
+            }
+        }
     }
 }

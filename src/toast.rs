@@ -44,9 +44,9 @@ use crate::panel::{reveal_panel, SlideMode};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-const ID_TOAST_ANIM: usize = 101;
-const ID_TOAST_HOLD: usize = 102;
-const ID_TOAST_EXPAND: usize = 103;
+pub(crate) const ID_TOAST_ANIM: usize = 101;
+pub(crate) const ID_TOAST_HOLD: usize = 102;
+pub(crate) const ID_TOAST_EXPAND: usize = 103;
 
 const TOAST_WIN_H: f32 = 44.0;
 const TOAST_PILL_H: f32 = 28.0;
@@ -782,65 +782,69 @@ pub unsafe extern "system" fn toast_wnd_proc(
         }
 
         WM_MOUSEMOVE => {
-            let mut core = core_cell.borrow_mut();
-            if !core.toast.tracking_leave {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                let _ = TrackMouseEvent(&mut tme);
-                core.toast.tracking_leave = true;
-            }
-            if !core.toast.hovered {
-                core.toast.hovered = true;
-                let _ = KillTimer(hwnd, ID_TOAST_HOLD);
-            }
-            if !core.toast.expand_armed {
-                core.toast.expand_armed = true;
-                SetTimer(hwnd, ID_TOAST_EXPAND, TOAST_EXPAND_HOVER_MS, None);
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                if !core.toast.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    core.toast.tracking_leave = true;
+                }
+                if !core.toast.hovered {
+                    core.toast.hovered = true;
+                    let _ = KillTimer(hwnd, ID_TOAST_HOLD);
+                }
+                if !core.toast.expand_armed {
+                    core.toast.expand_armed = true;
+                    SetTimer(hwnd, ID_TOAST_EXPAND, TOAST_EXPAND_HOVER_MS, None);
+                }
             }
             LRESULT(0)
         }
 
         WM_MOUSELEAVE => {
-            let mut core = core_cell.borrow_mut();
-            core.toast.tracking_leave = false;
-            core.toast.hovered = false;
-            core.toast.expand_armed = false;
-            let _ = KillTimer(hwnd, ID_TOAST_EXPAND);
-            if core.toast.visible && core.toast.slide_mode == SlideMode::Idle {
-                SetTimer(hwnd, ID_TOAST_HOLD, TOAST_HOLD_MS, None);
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                core.toast.tracking_leave = false;
+                core.toast.hovered = false;
+                core.toast.expand_armed = false;
+                let _ = KillTimer(hwnd, ID_TOAST_EXPAND);
+                if core.toast.visible && core.toast.slide_mode == SlideMode::Idle {
+                    SetTimer(hwnd, ID_TOAST_HOLD, TOAST_HOLD_MS, None);
+                }
             }
             LRESULT(0)
         }
 
         WM_LBUTTONDOWN => {
-            let mut core = core_cell.borrow_mut();
-            dismiss_toast(&mut core);
-            reveal_panel(&mut core, false, 0.0);
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                dismiss_toast(&mut core);
+                reveal_panel(&mut core, false, 0.0);
+            }
             LRESULT(0)
         }
 
         WM_TIMER => {
-            let mut core = core_cell.borrow_mut();
-            match wparam.0 {
-                ID_TOAST_ANIM => on_toast_anim_tick(&mut core),
-                ID_TOAST_HOLD => {
-                    let _ = KillTimer(hwnd, ID_TOAST_HOLD);
-                    if !core.toast.hovered {
-                        start_toast_retract(&mut core);
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                match wparam.0 {
+                    ID_TOAST_ANIM => on_toast_anim_tick(&mut core),
+                    ID_TOAST_HOLD => {
+                        let _ = KillTimer(hwnd, ID_TOAST_HOLD);
+                        if !core.toast.hovered {
+                            start_toast_retract(&mut core);
+                        }
                     }
-                }
-                ID_TOAST_EXPAND => {
-                    let _ = KillTimer(hwnd, ID_TOAST_EXPAND);
-                    if core.toast.hovered {
-                        dismiss_toast(&mut core);
-                        reveal_panel(&mut core, false, 0.0);
+                    ID_TOAST_EXPAND => {
+                        let _ = KillTimer(hwnd, ID_TOAST_EXPAND);
+                        if core.toast.hovered {
+                            dismiss_toast(&mut core);
+                            reveal_panel(&mut core, false, 0.0);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
             LRESULT(0)
         }

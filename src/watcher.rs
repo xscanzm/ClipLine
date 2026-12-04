@@ -15,7 +15,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
     FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -64,6 +64,7 @@ pub enum WorkerTask {
     StitchImages(Vec<PathBuf>),
     WatchMarkup(PathBuf),
     ReloadMarkupThumb(PathBuf),
+    RecycleFiles(Vec<PathBuf>),
     Shutdown,
 }
 
@@ -130,6 +131,12 @@ impl WorkerBridge {
 
     pub fn watch_markup(&self, path: PathBuf) {
         let _ = self.tx.send(WorkerTask::WatchMarkup(path));
+    }
+
+    pub fn recycle_files(&self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            let _ = self.tx.send(WorkerTask::RecycleFiles(paths));
+        }
     }
 
     pub fn drain_events(&self) -> Vec<WorkerEvent> {
@@ -200,7 +207,7 @@ impl WatcherHandle {
             let mm_w = markup_map.clone();
             threads.push(thread::spawn(move || {
                 unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 }
                 let post_ev = |ev: WorkerEvent| {
                     if let Ok(mut q) = events_w.lock() {
@@ -333,6 +340,15 @@ impl WatcherHandle {
                                     photo_w: pw,
                                     photo_h: ph,
                                 });
+                            }
+                        }
+                        WorkerTask::RecycleFiles(paths) => {
+                            for p in paths {
+                                let key = normalize_path_key(&p);
+                                let _ = crate::shell_ops::send_to_recycle_bin(&p);
+                                if let Ok(mut kf) = kf_w.lock() {
+                                    kf.remove(&key);
+                                }
                             }
                         }
                     }
@@ -559,5 +575,28 @@ fn watch_directory_loop(
 
         let _ = CloseHandle(io_event);
         let _ = CloseHandle(dir_handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_recycle_files_removes_temp_file_before_shutdown() {
+        let dir = std::env::temp_dir().join(format!("clipline_worker_recycle_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("worker_shot.png");
+        std::fs::write(&file, b"dummy").unwrap();
+        assert!(file.exists());
+
+        let inbox_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut watcher = WatcherHandle::start(HWND::default(), false, false, inbox_flag);
+        watcher.bridge.recycle_files(vec![file.clone()]);
+        watcher.shutdown();
+
+        assert!(!file.exists(), "worker thread must recycle queued file before shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

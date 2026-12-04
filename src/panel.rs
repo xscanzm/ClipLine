@@ -586,7 +586,9 @@ fn clear_hover_states(core: &mut AppCore) -> bool {
 fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
     let drag_payload: Option<(String, Option<usize>)>;
     {
-        let mut core = core_cell.borrow_mut();
+        let Ok(mut core) = core_cell.try_borrow_mut() else {
+            return;
+        };
         if !core.panel.tracking_leave {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -670,7 +672,9 @@ fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
             None,
         }
         let data = {
-            let core = core_cell.borrow();
+            let Ok(core) = core_cell.try_borrow() else {
+                return;
+            };
             match core.state.find_card(&item_id) {
                 Some(c) if c.is_note() => {
                     let txt = row_idx
@@ -701,7 +705,9 @@ fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
             DragData::None => {}
         }
 
-        let mut core = core_cell.borrow_mut();
+        let Ok(mut core) = core_cell.try_borrow_mut() else {
+            return;
+        };
         if let Some(c) = core.state.find_card_mut(&item_id) {
             c.dragging = false;
         }
@@ -715,7 +721,9 @@ fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
 }
 
 fn handle_left_down(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
-    let mut core = core_cell.borrow_mut();
+    let Ok(mut core) = core_cell.try_borrow_mut() else {
+        return;
+    };
     let dip_pt = lparam_to_dip(lparam, core.panel.dpi_scale());
     let is_ctrl = is_ctrl_down();
     let is_shift = is_shift_down();
@@ -916,11 +924,40 @@ fn handle_left_down(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
     }
 }
 
+enum DeferredShellAction {
+    OpenUrl(String),
+    OpenFile(std::path::PathBuf),
+    Markup(crate::app::MarkupAction),
+    RevealInExplorer(std::path::PathBuf),
+}
+
+impl DeferredShellAction {
+    fn run(self) {
+        match self {
+            DeferredShellAction::OpenUrl(url) => shell_ops::open_url(&url),
+            DeferredShellAction::OpenFile(path) => shell_ops::open_file(&path),
+            DeferredShellAction::Markup(crate::app::MarkupAction::OpenUrl(url)) => {
+                shell_ops::open_url(&url);
+            }
+            DeferredShellAction::Markup(crate::app::MarkupAction::EditImage { path, worker }) => {
+                if shell_ops::open_for_markup(&path) {
+                    if let Some(w) = worker {
+                        w.watch_markup(path);
+                    }
+                }
+            }
+            DeferredShellAction::RevealInExplorer(path) => shell_ops::reveal_in_explorer(&path),
+        }
+    }
+}
+
 fn handle_left_up(core_cell: &RefCell<AppCore>, hwnd: HWND) {
     unsafe {
         let _ = KillTimer(hwnd, ID_TIMER_LONG_PRESS);
     }
-    let mut core = core_cell.borrow_mut();
+    let Ok(mut core) = core_cell.try_borrow_mut() else {
+        return;
+    };
 
     if let Some(pid) = core.panel.press_item_id.take() {
         let row_idx = core.panel.press_row_idx.take();
@@ -959,35 +996,40 @@ fn handle_left_dblclick(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM
     unsafe {
         let _ = KillTimer(hwnd, ID_TIMER_LONG_PRESS);
     }
-    let mut core = core_cell.borrow_mut();
-    let dip_pt = lparam_to_dip(lparam, core.panel.dpi_scale());
-    core.panel.press_down_pos = None;
-    core.panel.press_item_id = None;
-    core.panel.press_row_idx = None;
+    let action = {
+        let Ok(mut core) = core_cell.try_borrow_mut() else {
+            return;
+        };
+        let dip_pt = lparam_to_dip(lparam, core.panel.dpi_scale());
+        core.panel.press_down_pos = None;
+        core.panel.press_item_id = None;
+        core.panel.press_row_idx = None;
 
-    let Some(hit) = hit_test_in_panel(&core, dip_pt) else {
-        return;
-    };
-    if hit.part != HitPart::Card {
-        return;
-    }
-    let Some(cid) = hit.card_id else {
-        return;
-    };
-    if let Some(card) = core.state.find_card(&cid) {
-        if card.is_note() {
-            if let Some(ri) = hit.row_idx {
-                if let Some(snip) = card.snippets.get(ri) {
-                    if snip.is_url {
-                        shell_ops::open_url(&snip.text);
-                    }
-                }
-            }
-        } else if let Some(path) = &card.path {
-            if path.exists() {
-                shell_ops::open_file(path);
-            }
+        let Some(hit) = hit_test_in_panel(&core, dip_pt) else {
+            return;
+        };
+        if hit.part != HitPart::Card {
+            return;
         }
+        let Some(cid) = hit.card_id else {
+            return;
+        };
+        core.state.find_card(&cid).and_then(|card| {
+            if card.is_note() {
+                hit.row_idx
+                    .and_then(|ri| card.snippets.get(ri))
+                    .filter(|snip| snip.is_url)
+                    .map(|snip| DeferredShellAction::OpenUrl(snip.text.clone()))
+            } else {
+                card.path
+                    .as_ref()
+                    .filter(|p| p.exists())
+                    .map(|p| DeferredShellAction::OpenFile(p.clone()))
+            }
+        })
+    };
+    if let Some(a) = action {
+        a.run();
     }
 }
 
@@ -995,22 +1037,31 @@ fn handle_long_press_timeout(core_cell: &RefCell<AppCore>, hwnd: HWND) {
     unsafe {
         let _ = KillTimer(hwnd, ID_TIMER_LONG_PRESS);
     }
-    let mut core = core_cell.borrow_mut();
-    let Some(pid) = core.panel.press_item_id.take() else {
-        return;
+    let action = {
+        let Ok(mut core) = core_cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(pid) = core.panel.press_item_id.take() else {
+            return;
+        };
+        core.panel.did_long_press = true;
+        core.panel.press_down_pos = None;
+        core.panel.press_row_idx = None;
+        if let Some(c) = core.state.find_card_mut(&pid) {
+            c.pressed = false;
+        }
+        render_and_present(&mut core);
+        core.prepare_markup_action(&pid).map(DeferredShellAction::Markup)
     };
-    core.panel.did_long_press = true;
-    core.panel.press_down_pos = None;
-    core.panel.press_row_idx = None;
-    if let Some(c) = core.state.find_card_mut(&pid) {
-        c.pressed = false;
+    if let Some(a) = action {
+        a.run();
     }
-    render_and_present(&mut core);
-    core.markup_card(&pid);
 }
 
 fn handle_wheel(core_cell: &RefCell<AppCore>, hwnd: HWND, wparam: WPARAM, lparam: LPARAM, horizontal: bool) {
-    let mut core = core_cell.borrow_mut();
+    let Ok(mut core) = core_cell.try_borrow_mut() else {
+        return;
+    };
     let mut screen_pt = POINT {
         x: (lparam.0 & 0xFFFF) as i16 as i32,
         y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -1062,7 +1113,12 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
     }
 
     let (ctx, is_zh, cursor) = {
-        let mut core = core_cell.borrow_mut();
+        let Ok(mut core) = core_cell.try_borrow_mut() else {
+            return;
+        };
+        if core.panel.menu_open {
+            return;
+        }
         let dip_pt = lparam_to_dip(lparam, core.panel.dpi_scale());
         let Some(hit) = hit_test_in_panel(&core, dip_pt) else {
             return;
@@ -1126,7 +1182,9 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
 
     let cmd = unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
-            core_cell.borrow_mut().panel.menu_open = false;
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                core.panel.menu_open = false;
+            }
             return;
         };
         let add_item = |id: usize, text: &str| {
@@ -1137,21 +1195,23 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
         match &ctx {
             MenuCtx::Note { card_id, snip_id, snip_url, .. } => {
                 if snip_id.is_some() {
-                    let preview = {
-                        let core = core_cell.borrow();
-                        core.state
-                            .find_card(card_id)
-                            .and_then(|c| c.snippets.iter().find(|s| Some(&s.id) == snip_id.as_ref()))
-                            .map(|s| {
-                                let chars: Vec<char> = s.text.chars().collect();
-                                if chars.len() > 14 {
-                                    format!("{}...", chars[..14].iter().collect::<String>())
-                                } else {
-                                    s.text.clone()
-                                }
-                            })
-                            .unwrap_or_default()
-                    };
+                    let preview = core_cell
+                        .try_borrow()
+                        .ok()
+                        .and_then(|core| {
+                            core.state
+                                .find_card(card_id)
+                                .and_then(|c| c.snippets.iter().find(|s| Some(&s.id) == snip_id.as_ref()))
+                                .map(|s| {
+                                    let chars: Vec<char> = s.text.chars().collect();
+                                    if chars.len() > 14 {
+                                        format!("{}...", chars[..14].iter().collect::<String>())
+                                    } else {
+                                        s.text.clone()
+                                    }
+                                })
+                        })
+                        .unwrap_or_default();
                     let lbl = if is_zh {
                         format!("复制：\"{preview}\"")
                     } else {
@@ -1199,71 +1259,77 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
         chosen.0 as usize
     };
 
-    let mut core = core_cell.borrow_mut();
-    core.panel.menu_open = false;
-    match (ctx, cmd) {
-        (MenuCtx::Note { card_id, snip_id: Some(sid), row_idx: Some(ri), .. }, CMD_COPY_ROW) => {
-            core.copy_snippet(&sid, &card_id, ri);
-            render_and_present(&mut core);
-            ensure_anim_running(&mut core.panel);
-        }
-        (MenuCtx::Note { snip_url: Some(url), .. }, CMD_OPEN_URL) => {
-            shell_ops::open_url(&url);
-        }
-        (MenuCtx::Note { snip_id: Some(sid), .. }, CMD_DEL_ROW) => {
-            core.remove_snippet(&sid);
-            clamp_panel_scroll(&mut core);
-            render_and_present(&mut core);
-            sync_selection_hotkeys(&mut core);
-        }
-        (MenuCtx::Note { card_id, .. }, CMD_CLEAR_PAGE) => {
-            core.discard_card(&card_id, false);
-            clamp_panel_scroll(&mut core);
-            render_and_present(&mut core);
-            ensure_anim_running(&mut core.panel);
-            sync_selection_hotkeys(&mut core);
-        }
-        (MenuCtx::Note { .. }, CMD_CLEAR_ALL_NOTES) => {
-            core.state.clear_all_notes();
-            core.save_state();
-            clamp_panel_scroll(&mut core);
-            render_and_present(&mut core);
-            sync_selection_hotkeys(&mut core);
-        }
-        (MenuCtx::Shot { card_id, .. }, CMD_SHOT_COPY) => {
-            core.copy_screenshot(&card_id);
-            render_and_present(&mut core);
-            ensure_anim_running(&mut core.panel);
-        }
-        (MenuCtx::Shot { card_id, .. }, CMD_SHOT_OPEN) => {
-            if let Some(p) = core.state.find_card(&card_id).and_then(|c| c.path.clone()) {
-                shell_ops::open_file(&p);
+    let deferred = {
+        let Ok(mut core) = core_cell.try_borrow_mut() else {
+            return;
+        };
+        core.panel.menu_open = false;
+        let mut deferred: Option<DeferredShellAction> = None;
+        match (ctx, cmd) {
+            (MenuCtx::Note { card_id, snip_id: Some(sid), row_idx: Some(ri), .. }, CMD_COPY_ROW) => {
+                core.copy_snippet(&sid, &card_id, ri);
+                render_and_present(&mut core);
+                ensure_anim_running(&mut core.panel);
             }
-        }
-        (MenuCtx::Shot { card_id, .. }, CMD_SHOT_EDIT) => {
-            core.markup_card(&card_id);
-        }
-        (MenuCtx::Shot { card_id, .. }, CMD_SHOT_REVEAL) => {
-            if let Some(p) = core.state.find_card(&card_id).and_then(|c| c.path.clone()) {
-                shell_ops::reveal_in_explorer(&p);
+            (MenuCtx::Note { snip_url: Some(url), .. }, CMD_OPEN_URL) => {
+                deferred = Some(DeferredShellAction::OpenUrl(url));
             }
-        }
-        (MenuCtx::Shot { card_id, .. }, CMD_SHOT_DESKTOP) => {
-            core.save_card_to_desktop(&card_id);
-            clamp_panel_scroll(&mut core);
-            render_and_present(&mut core);
-            ensure_anim_running(&mut core.panel);
-        }
-        (MenuCtx::Shot { card_id, .. }, CMD_SHOT_DISCARD) => {
-            core.discard_card(&card_id, false);
-            clamp_panel_scroll(&mut core);
-            render_and_present(&mut core);
-            ensure_anim_running(&mut core.panel);
-            sync_selection_hotkeys(&mut core);
-        }
-        (MenuCtx::Shot { card_id, .. }, CMD_SHOT_TRASH) => {
-            if let Some(p) = core.state.find_card(&card_id).and_then(|c| c.path.clone()) {
-                if shell_ops::send_to_recycle_bin(&p) {
+            (MenuCtx::Note { snip_id: Some(sid), .. }, CMD_DEL_ROW) => {
+                core.remove_snippet(&sid);
+                clamp_panel_scroll(&mut core);
+                render_and_present(&mut core);
+                sync_selection_hotkeys(&mut core);
+            }
+            (MenuCtx::Note { card_id, .. }, CMD_CLEAR_PAGE) => {
+                core.discard_card(&card_id, false);
+                clamp_panel_scroll(&mut core);
+                render_and_present(&mut core);
+                ensure_anim_running(&mut core.panel);
+                sync_selection_hotkeys(&mut core);
+            }
+            (MenuCtx::Note { .. }, CMD_CLEAR_ALL_NOTES) => {
+                core.state.clear_all_notes();
+                core.save_state();
+                clamp_panel_scroll(&mut core);
+                render_and_present(&mut core);
+                sync_selection_hotkeys(&mut core);
+            }
+            (MenuCtx::Shot { card_id, .. }, CMD_SHOT_COPY) => {
+                core.copy_screenshot(&card_id);
+                render_and_present(&mut core);
+                ensure_anim_running(&mut core.panel);
+            }
+            (MenuCtx::Shot { card_id, .. }, CMD_SHOT_OPEN) => {
+                if let Some(p) = core.state.find_card(&card_id).and_then(|c| c.path.clone()) {
+                    deferred = Some(DeferredShellAction::OpenFile(p));
+                }
+            }
+            (MenuCtx::Shot { card_id, .. }, CMD_SHOT_EDIT) => {
+                deferred = core.prepare_markup_action(&card_id).map(DeferredShellAction::Markup);
+            }
+            (MenuCtx::Shot { card_id, .. }, CMD_SHOT_REVEAL) => {
+                if let Some(p) = core.state.find_card(&card_id).and_then(|c| c.path.clone()) {
+                    deferred = Some(DeferredShellAction::RevealInExplorer(p));
+                }
+            }
+            (MenuCtx::Shot { card_id, .. }, CMD_SHOT_DESKTOP) => {
+                core.save_card_to_desktop(&card_id);
+                clamp_panel_scroll(&mut core);
+                render_and_present(&mut core);
+                ensure_anim_running(&mut core.panel);
+            }
+            (MenuCtx::Shot { card_id, .. }, CMD_SHOT_DISCARD) => {
+                core.discard_card(&card_id, false);
+                clamp_panel_scroll(&mut core);
+                render_and_present(&mut core);
+                ensure_anim_running(&mut core.panel);
+                sync_selection_hotkeys(&mut core);
+            }
+            (MenuCtx::Shot { card_id, .. }, CMD_SHOT_TRASH) => {
+                if let Some(p) = core.state.find_card(&card_id).and_then(|c| c.path.clone()) {
+                    if p.exists() {
+                        core.recycle_paths(vec![p]);
+                    }
                     sound::play_trash(core.config.data.sound_on);
                     core.drop_card_only(&card_id, true);
                     clamp_panel_scroll(&mut core);
@@ -1272,8 +1338,12 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
                     sync_selection_hotkeys(&mut core);
                 }
             }
+            _ => {}
         }
-        _ => {}
+        deferred
+    };
+    if let Some(a) = deferred {
+        a.run();
     }
 }
 
@@ -1299,7 +1369,9 @@ pub unsafe extern "system" fn panel_wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
 
         WM_NCHITTEST => {
-            let core = core_cell.borrow();
+            let Ok(core) = core_cell.try_borrow() else {
+                return LRESULT(HTTRANSPARENT as isize);
+            };
             let mut pt = POINT {
                 x: (lparam.0 & 0xFFFF) as i16 as i32,
                 y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -1317,8 +1389,10 @@ pub unsafe extern "system" fn panel_wnd_proc(
         }
 
         WM_SETCURSOR => {
-            let core = core_cell.borrow();
-            let interactive = core.panel.hovered_part.is_some();
+            let interactive = core_cell
+                .try_borrow()
+                .map(|c| c.panel.hovered_part.is_some())
+                .unwrap_or(false);
             let cur_id = if interactive { IDC_HAND } else { IDC_ARROW };
             if let Ok(hcur) = LoadCursorW(None, cur_id) {
                 SetCursor(hcur);
@@ -1332,10 +1406,11 @@ pub unsafe extern "system" fn panel_wnd_proc(
         }
 
         WM_MOUSELEAVE => {
-            let mut core = core_cell.borrow_mut();
-            core.panel.tracking_leave = false;
-            if clear_hover_states(&mut core) {
-                render_and_present(&mut core);
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                core.panel.tracking_leave = false;
+                if clear_hover_states(&mut core) {
+                    render_and_present(&mut core);
+                }
             }
             LRESULT(0)
         }
@@ -1373,25 +1448,29 @@ pub unsafe extern "system" fn panel_wnd_proc(
         WM_TIMER => {
             match wparam.0 {
                 ID_TIMER_ANIM => {
-                    let mut core = core_cell.borrow_mut();
-                    on_anim_tick(&mut core);
+                    if let Ok(mut core) = core_cell.try_borrow_mut() {
+                        on_anim_tick(&mut core);
+                    }
                 }
                 ID_TIMER_HOVER => {
-                    let mut core = core_cell.borrow_mut();
-                    on_hover_tick(&mut core);
+                    if let Ok(mut core) = core_cell.try_borrow_mut() {
+                        on_hover_tick(&mut core);
+                    }
                 }
                 ID_TIMER_GUST => {
-                    let mut core = core_cell.borrow_mut();
-                    on_gust_tick(&mut core);
+                    if let Ok(mut core) = core_cell.try_borrow_mut() {
+                        on_gust_tick(&mut core);
+                    }
                 }
                 ID_TIMER_LONG_PRESS => {
                     handle_long_press_timeout(core_cell, hwnd);
                 }
                 ID_TIMER_STARTUP_PEEK => {
-                    let _ = KillTimer(hwnd, ID_TIMER_STARTUP_PEEK);
-                    let mut core = core_cell.borrow_mut();
-                    if core.state.live_count() > 0 {
-                        reveal_panel(&mut core, false, 2.5);
+                    if let Ok(mut core) = core_cell.try_borrow_mut() {
+                        let _ = KillTimer(hwnd, ID_TIMER_STARTUP_PEEK);
+                        if core.state.live_count() > 0 {
+                            reveal_panel(&mut core, false, 2.5);
+                        }
                     }
                 }
                 _ => {}

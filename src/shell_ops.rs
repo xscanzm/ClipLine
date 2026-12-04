@@ -47,6 +47,22 @@ pub fn send_to_recycle_bin(path: &Path) -> bool {
     std::fs::remove_file(&clean).is_ok()
 }
 
+pub fn recycle_files_async(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+        for p in paths {
+            let _ = send_to_recycle_bin(&p);
+        }
+        windows::Win32::System::Com::CoUninitialize();
+    });
+}
+
 pub fn open_file(path: &Path) {
     let wide = to_wide_null(&strip_unc_prefix(path).to_string_lossy());
     unsafe {
@@ -209,6 +225,33 @@ mod tests {
 
         assert!(send_to_recycle_bin(&file));
         assert!(!file.exists(), "file must be removed from folder after trashing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recycle_bin_works_from_sta_background_thread() {
+        let dir = std::env::temp_dir().join(format!("clipline_recycle_sta_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sta_shot.png");
+        std::fs::write(&file, b"dummy").unwrap();
+        assert!(file.exists());
+
+        let file_clone = file.clone();
+        let ok = std::thread::spawn(move || unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let res = send_to_recycle_bin(&file_clone);
+            windows::Win32::System::Com::CoUninitialize();
+            res
+        })
+        .join()
+        .unwrap();
+
+        assert!(ok);
+        assert!(!file.exists(), "file must be removed from folder after STA thread trashing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
