@@ -152,7 +152,7 @@ impl IDataObject_Impl for ClipDataObject_Impl {
     }
 }
 
-pub fn start_text_drag(text: &str) {
+pub fn start_text_drag(text: &str) -> bool {
     let mut ansi_bytes = text.as_bytes().to_vec();
     ansi_bytes.push(0);
     let payloads = vec![
@@ -165,10 +165,10 @@ pub fn start_text_drag(text: &str) {
             bytes: ansi_bytes,
         },
     ];
-    run_drag(payloads);
+    run_drag(payloads)
 }
 
-pub fn start_file_drag(path: PathBuf, dib_bytes: Option<Vec<u8>>) {
+pub fn start_file_drag(path: PathBuf, dib_bytes: Option<Vec<u8>>) -> bool {
     let mut payloads = vec![
         FormatPayload {
             cf: CF_HDROP.0,
@@ -182,20 +182,20 @@ pub fn start_file_drag(path: PathBuf, dib_bytes: Option<Vec<u8>>) {
     if let Some(dib) = dib_bytes {
         payloads.push(FormatPayload { cf: CF_DIB.0, bytes: dib });
     }
-    run_drag(payloads);
+    run_drag(payloads)
 }
 
-fn run_drag(payloads: Vec<FormatPayload>) {
+fn run_drag(payloads: Vec<FormatPayload>) -> bool {
     let data_obj: IDataObject = ClipDataObject { payloads }.into();
     let drop_src: IDropSource = ClipDropSource.into();
     let mut effect = DROPEFFECT(0);
     unsafe {
-        let _ = DoDragDrop(
+        DoDragDrop(
             &data_obj,
             &drop_src,
             DROPEFFECT_COPY | DROPEFFECT_MOVE,
             &mut effect,
-        );
+        ) == windows::Win32::Foundation::DRAGDROP_S_DROP
     }
 }
 

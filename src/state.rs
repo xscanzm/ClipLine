@@ -1,10 +1,33 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 use crate::config::{Config, SnippetRecord, StoredV2};
 use crate::model::{now_unix_secs, CardItem, TextSnippet, ThumbBitmap};
 
 pub const MAX_SCREENSHOTS: usize = 10;
 pub const MAX_TEXT_SNIPPETS: usize = 20;
 pub const PAGE_CAPACITY: usize = 10;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PurgeResult {
+    pub removed_screenshots: Vec<PathBuf>,
+    pub removed_snippets: usize,
+}
+
+impl PurgeResult {
+    pub fn is_empty(&self) -> bool {
+        self.removed_screenshots.is_empty() && self.removed_snippets == 0
+    }
+}
+
+fn file_mtime_unix_secs(path: &Path, fallback: f64) -> f64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64().min(fallback))
+        .unwrap_or(fallback)
+}
 
 pub struct LineState {
     pub screenshots: Vec<CardItem>,
@@ -136,7 +159,9 @@ impl LineState {
 
         if let Some(pos) = self.text_snippets.iter().position(|s| s.text == cleaned) {
             let mut existing = self.text_snippets.remove(pos);
-            existing.time = now_unix_secs();
+            let now = now_unix_secs();
+            existing.time = now;
+            existing.last_used_time = now;
             self.text_snippets.insert(0, existing);
         } else {
             self.text_snippets.insert(0, TextSnippet::new(cleaned.to_string(), None, None));
@@ -164,9 +189,10 @@ impl LineState {
 
     pub fn hang_screenshot(&mut self, path: PathBuf, thumb: ThumbBitmap, photo_w: f32, photo_h: f32) -> (Option<String>, Vec<PathBuf>) {
         let norm = normalize_path_key(&path);
-        if let Some(existing) = self.screenshots.iter().find(|s| {
+        if let Some(existing) = self.screenshots.iter_mut().find(|s| {
             !s.falling && s.path.as_ref().map(|p| normalize_path_key(p) == norm).unwrap_or(false)
         }) {
+            existing.last_used_time = now_unix_secs();
             return (Some(existing.id.clone()), Vec::new());
         }
 
@@ -315,17 +341,112 @@ impl LineState {
             if s.selected && !s.falling {
                 s.selected = false;
                 s.copied_time = copied_now;
+                s.last_used_time = copied_now;
                 s.nudge(2.5);
             }
         }
     }
 
+    pub fn touch_snippet(&mut self, snippet_id: &str, now: f64) -> bool {
+        let mut changed = false;
+        for s in &mut self.text_snippets {
+            if s.id == snippet_id {
+                s.last_used_time = now;
+                changed = true;
+            }
+        }
+        for s in &mut self.note_card_1.snippets {
+            if s.id == snippet_id {
+                s.last_used_time = now;
+            }
+        }
+        for s in &mut self.note_card_2.snippets {
+            if s.id == snippet_id {
+                s.last_used_time = now;
+            }
+        }
+        changed
+    }
+
+    pub fn touch_snippets(&mut self, snippet_ids: &[String], now: f64) -> bool {
+        if snippet_ids.is_empty() {
+            return false;
+        }
+        let id_set: HashSet<&str> = snippet_ids.iter().map(|s| s.as_str()).collect();
+        let mut changed = false;
+        for s in &mut self.text_snippets {
+            if id_set.contains(s.id.as_str()) {
+                s.last_used_time = now;
+                changed = true;
+            }
+        }
+        for s in &mut self.note_card_1.snippets {
+            if id_set.contains(s.id.as_str()) {
+                s.last_used_time = now;
+            }
+        }
+        for s in &mut self.note_card_2.snippets {
+            if id_set.contains(s.id.as_str()) {
+                s.last_used_time = now;
+            }
+        }
+        changed
+    }
+
+    pub fn touch_screenshot(&mut self, card_id: &str, now: f64) -> bool {
+        if let Some(s) = self.screenshots.iter_mut().find(|s| s.id == card_id && !s.falling) {
+            s.last_used_time = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn purge_expired(&mut self, now: f64, retention_hours: u32) -> PurgeResult {
+        if retention_hours == 0 {
+            return PurgeResult::default();
+        }
+        let max_age = (retention_hours as f64) * 3600.0;
+        let dragging_id = self.dragging_id.clone();
+
+        let mut removed_screenshots = Vec::new();
+        let mut kept_screenshots = Vec::with_capacity(self.screenshots.len());
+        for s in self.screenshots.drain(..) {
+            let is_dragging = dragging_id.as_deref() == Some(s.id.as_str());
+            if s.falling || is_dragging || (now - s.last_used_time) < max_age {
+                kept_screenshots.push(s);
+            } else if let Some(p) = s.path {
+                removed_screenshots.push(p);
+            }
+        }
+        self.screenshots = kept_screenshots;
+
+        let prev_snips = self.text_snippets.len();
+        self.text_snippets.retain(|s| (now - s.last_used_time) < max_age);
+        let removed_snippets = prev_snips - self.text_snippets.len();
+        if removed_snippets > 0 {
+            self.sync_note_cards();
+        }
+
+        PurgeResult {
+            removed_screenshots,
+            removed_snippets,
+        }
+    }
+
     pub fn to_stored_v2(&self) -> StoredV2 {
+        let mut screenshot_last_used = BTreeMap::new();
         let screenshots = self
             .screenshots
             .iter()
             .filter(|s| !s.falling)
-            .filter_map(|s| s.path.as_ref().map(|p| p.to_string_lossy().to_string()))
+            .filter_map(|s| {
+                s.path.as_ref().map(|p| {
+                    let raw = p.to_string_lossy().to_string();
+                    screenshot_last_used.insert(normalize_path_key(p), s.last_used_time);
+                    raw
+                })
+            })
             .collect();
         let snippets = self
             .text_snippets
@@ -334,9 +455,14 @@ impl LineState {
                 id: s.id.clone(),
                 text: s.text.clone(),
                 time: s.time,
+                last_used_time: Some(s.last_used_time),
             })
             .collect();
-        StoredV2 { screenshots, snippets }
+        StoredV2 {
+            screenshots,
+            snippets,
+            screenshot_last_used,
+        }
     }
 
     pub fn save_to_config(&self, cfg: &mut Config) {
@@ -355,6 +481,7 @@ impl LineState {
         };
         self.screenshots.clear();
         self.text_snippets.clear();
+        let now = now_unix_secs();
 
         if let Some(sv2) = &cfg.data.stored_v2 {
             for p_str in &sv2.screenshots {
@@ -364,17 +491,27 @@ impl LineState {
                 let p = PathBuf::from(p_str);
                 if p.exists() {
                     if let Some((thumb, pw, ph)) = load_thumb(&p) {
-                        self.screenshots.push(CardItem::new_screenshot(p, thumb, pw, ph));
+                        let last_used = sv2
+                            .screenshot_last_used
+                            .get(&normalize_path_key(&p))
+                            .or_else(|| sv2.screenshot_last_used.get(p_str))
+                            .copied()
+                            .unwrap_or_else(|| file_mtime_unix_secs(&p, now));
+                        self.screenshots
+                            .push(CardItem::new_screenshot(p, thumb, pw, ph).with_last_used_time(last_used));
                     }
                 }
             }
             for rec in &sv2.snippets {
                 if !rec.text.trim().is_empty() && self.text_snippets.len() < MAX_TEXT_SNIPPETS {
-                    self.text_snippets.push(TextSnippet::new(
-                        rec.text.clone(),
-                        Some(rec.time),
-                        Some(rec.id.clone()),
-                    ));
+                    self.text_snippets.push(
+                        TextSnippet::new(
+                            rec.text.clone(),
+                            Some(rec.time),
+                            Some(rec.id.clone()),
+                        )
+                        .with_last_used(rec.last_used_time),
+                    );
                 }
             }
         } else {
@@ -385,7 +522,9 @@ impl LineState {
                 let p = PathBuf::from(p_str);
                 if p.exists() {
                     if let Some((thumb, pw, ph)) = load_thumb(&p) {
-                        self.screenshots.push(CardItem::new_screenshot(p, thumb, pw, ph));
+                        let last_used = file_mtime_unix_secs(&p, now);
+                        self.screenshots
+                            .push(CardItem::new_screenshot(p, thumb, pw, ph).with_last_used_time(last_used));
                     }
                 }
             }
@@ -475,5 +614,103 @@ mod tests {
         assert_eq!(cards.len(), 11);
         assert!(!cards[0].is_note());
         assert!(cards[10].is_note());
+    }
+
+    #[test]
+    fn auto_clear_expires_stale_items_and_extends_on_copy_use() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipline_state_expiry_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p_expired = dir.join("expired.png");
+        let p_copied = dir.join("copied.png");
+        let p_drag = dir.join("drag.png");
+        for p in [&p_expired, &p_copied, &p_drag] {
+            std::fs::write(p, b"png").unwrap();
+        }
+
+        let now = 2_000_000_000.0;
+        let h = 3600.0;
+        let mut line = LineState::default();
+
+        // Screenshots created 50h ago (past default 48h)
+        line.screenshots.push(
+            CardItem::new_screenshot(p_expired.clone(), dummy_thumb(), 136.0, 100.0)
+                .with_last_used_time(now - 50.0 * h),
+        );
+        let s_copied = CardItem::new_screenshot(p_copied.clone(), dummy_thumb(), 136.0, 100.0)
+            .with_last_used_time(now - 50.0 * h);
+        let s_copied_id = s_copied.id.clone();
+        line.screenshots.push(s_copied);
+
+        let s_drag = CardItem::new_screenshot(p_drag.clone(), dummy_thumb(), 136.0, 100.0)
+            .with_last_used_time(now - 50.0 * h);
+        let s_drag_id = s_drag.id.clone();
+        line.screenshots.push(s_drag);
+
+        // Copy use on p_copied at (now - 10h) -> should survive 48h and 24h!
+        assert!(line.touch_screenshot(&s_copied_id, now - 10.0 * h));
+        // Currently being dragged -> protected while dragging
+        line.dragging_id = Some(s_drag_id.clone());
+
+        // Snippets created 60h ago
+        let mut sn_old = TextSnippet::new("expired text".to_string(), Some(now - 60.0 * h), None);
+        sn_old.last_used_time = now - 60.0 * h;
+        let mut sn_copied = TextSnippet::new("copied text".to_string(), Some(now - 60.0 * h), None);
+        sn_copied.last_used_time = now - 60.0 * h;
+        let sn_copied_id = sn_copied.id.clone();
+        let mut sn_batch = TextSnippet::new("batch text".to_string(), Some(now - 60.0 * h), None);
+        sn_batch.last_used_time = now - 60.0 * h;
+        let sn_batch_id = sn_batch.id.clone();
+
+        line.text_snippets = vec![sn_old, sn_copied, sn_batch];
+        line.sync_note_cards();
+
+        assert!(line.touch_snippet(&sn_copied_id, now - 20.0 * h));
+        assert!(line.touch_snippets(std::slice::from_ref(&sn_batch_id), now - 5.0 * h));
+
+        // 0 = disabled -> purges nothing
+        let res_off = line.purge_expired(now, 0);
+        assert!(res_off.is_empty());
+
+        // Default 48h -> purges p_expired and sn_old; keeps p_copied, p_drag (dragging), sn_copied, sn_batch
+        let res_48 = line.purge_expired(now, 48);
+        assert_eq!(res_48.removed_screenshots, vec![p_expired.clone()]);
+        assert_eq!(res_48.removed_snippets, 1);
+        assert_eq!(line.screenshots.len(), 2);
+        assert_eq!(line.text_snippets.len(), 2);
+
+        // Round-trip via StoredV2 preserves last_used_time
+        line.dragging_id = None;
+        let mut cfg = Config::load_from_file(dir.clone(), dir.join("settings.json"));
+        line.save_to_config(&mut cfg);
+        let reloaded_cfg = Config::load_from_file(dir.clone(), dir.join("settings.json"));
+        let mut restored = LineState::default();
+        restored.restore_from_config(&reloaded_cfg, |_| Some((dummy_thumb(), 136.0, 100.0)));
+        assert_eq!(restored.text_snippets.len(), 2);
+        assert!((restored.text_snippets[0].last_used_time - (now - 20.0 * h)).abs() < 1e-3);
+
+        // 24h removes 50h-old drag shot (now not dragging) and keeps 20h-old sn_copied & 10h-old p_copied
+        let res_24 = restored.purge_expired(now, 24);
+        assert_eq!(res_24.removed_screenshots, vec![p_drag]);
+        assert_eq!(res_24.removed_snippets, 0);
+
+        // Custom 12h removes 20h-old sn_copied, keeps 10h-old p_copied and 5h-old sn_batch
+        let res_12 = restored.purge_expired(now, 12);
+        assert!(res_12.removed_screenshots.is_empty());
+        assert_eq!(res_12.removed_snippets, 1);
+        assert_eq!(restored.text_snippets[0].id, sn_batch_id);
+        assert_eq!(restored.screenshots.len(), 1);
+        assert_eq!(restored.screenshots[0].path.as_ref(), Some(&p_copied));
+
+        // 7 days check at +6d keeps fresh item if used within 7d
+        let mut fresh_line = LineState::default();
+        fresh_line.hang_text("recent");
+        assert!(fresh_line.purge_expired(now_unix_secs() + 10.0, 168).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

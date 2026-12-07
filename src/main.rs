@@ -3,6 +3,7 @@
 mod app;
 mod clipboard;
 mod config;
+mod dialog;
 mod drag_drop;
 mod icons;
 mod imaging;

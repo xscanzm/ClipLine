@@ -22,13 +22,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenuEx, TranslateMessage,
     GWLP_USERDATA, HICON, IDI_APPLICATION, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_DISABLED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CLIPBOARDUPDATE, WM_CONTEXTMENU, WM_CREATE, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLIPBOARDUPDATE, WM_CONTEXTMENU, WM_CREATE,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 use crate::clipboard::{self, ClipboardSnapshot};
-use crate::config::{get_inbox_dir, Config};
+use crate::config::{format_auto_clear_label, get_inbox_dir, Config, MAX_AUTO_CLEAR_HOURS};
+use crate::dialog;
 use crate::imaging;
 use crate::model::now_unix_secs;
 use crate::panel::{
@@ -46,6 +47,9 @@ use crate::watcher::{WatcherHandle, WorkerBridge, WorkerEvent, WM_APP_WORKER_EVE
 pub const HOTKEY_TOGGLE: i32 = 1001;
 pub const HOTKEY_COPY_SEL: i32 = 1002;
 pub const HOTKEY_ESC_SEL: i32 = 1003;
+
+pub const ID_TIMER_AUTO_CLEAR: usize = 2001;
+const AUTO_CLEAR_INTERVAL_MS: u32 = 5 * 60 * 1000;
 
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const TRAY_UID: u32 = 1;
@@ -105,40 +109,46 @@ impl AppCore {
         }
         sound::play_tink(self.config.data.sound_on);
         let now = now_unix_secs();
+        self.state.touch_snippet(snippet_id, now);
         if let Some(card) = self.state.find_card_mut(card_id) {
             card.copied_row_idx = Some(row_idx);
             card.copied_row_time = now;
             card.nudge(2.5);
         }
+        self.save_state();
     }
 
     pub fn copy_selected_snippets(&mut self, card_id: &str) -> usize {
-        let selected_texts: Vec<String> = match self.state.find_card(card_id) {
+        let selected: Vec<(String, String)> = match self.state.find_card(card_id) {
             Some(c) if c.is_note() && !c.selected_snippet_ids.is_empty() => c
                 .snippets
                 .iter()
                 .filter(|s| c.selected_snippet_ids.contains(&s.id))
-                .map(|s| s.text.clone())
+                .map(|s| (s.id.clone(), s.text.clone()))
                 .collect(),
             _ => return 0,
         };
-        if selected_texts.is_empty() {
+        if selected.is_empty() {
             return 0;
         }
 
-        let count = selected_texts.len();
+        let count = selected.len();
+        let selected_ids: Vec<String> = selected.iter().map(|(id, _)| id.clone()).collect();
+        let selected_texts: Vec<&str> = selected.iter().map(|(_, t)| t.as_str()).collect();
         let combined = selected_texts.join("\n");
         if let Some(seq) = clipboard::copy_text(self.msg_hwnd, &combined) {
             self.last_self_seq = seq;
         }
         sound::play_tink(self.config.data.sound_on);
         let now = now_unix_secs();
+        self.state.touch_snippets(&selected_ids, now);
         if let Some(card) = self.state.find_card_mut(card_id) {
             card.clear_snippet_selection();
             card.copied_row_idx = Some(0);
             card.copied_row_time = now;
             card.nudge(2.5);
         }
+        self.save_state();
         count
     }
 
@@ -160,10 +170,12 @@ impl AppCore {
         }
         sound::play_tink(self.config.data.sound_on);
         let now = now_unix_secs();
+        self.state.touch_screenshot(card_id, now);
         if let Some(card) = self.state.find_card_mut(card_id) {
             card.copied_time = now;
             card.nudge(3.0);
         }
+        self.save_state();
     }
 
     pub fn copy_selected_screenshots(&mut self) -> usize {
@@ -182,7 +194,40 @@ impl AppCore {
         }
         sound::play_tink(self.config.data.sound_on);
         self.state.clear_selected_screenshots(now_unix_secs());
+        self.save_state();
         count
+    }
+
+    pub fn purge_expired_history(&mut self) -> bool {
+        let res = self
+            .state
+            .purge_expired(now_unix_secs(), self.config.data.auto_clear_hours);
+        if res.is_empty() {
+            return false;
+        }
+        if !res.removed_screenshots.is_empty() {
+            let inbox = get_inbox_dir();
+            let to_recycle: Vec<PathBuf> = res
+                .removed_screenshots
+                .into_iter()
+                .filter(|p| shell_ops::is_in_inbox(p, &inbox) && p.exists())
+                .collect();
+            self.recycle_paths(to_recycle);
+        }
+        self.save_state();
+        sync_selection_hotkeys(self);
+        true
+    }
+
+    pub fn set_auto_clear_hours(&mut self, hours: u32) {
+        self.config.data.auto_clear_hours = hours.min(MAX_AUTO_CLEAR_HOURS);
+        self.config.save();
+        self.purge_expired_history();
+        if self.panel.is_revealed {
+            clamp_panel_scroll(self);
+            render_and_present(self);
+            ensure_anim_running(&mut self.panel);
+        }
     }
 
     pub fn request_stitch_selected(&mut self) {
@@ -321,7 +366,6 @@ pub fn run_application() -> windows::core::Result<()> {
 
     let mut state = LineState::new(config.data.max_screenshots);
     state.restore_from_config(&config, imaging::load_thumbnail_from_file);
-    let has_initial_items = state.live_count() > 0;
 
     let renderer = Renderer::new()?;
     let panel = PanelState::new();
@@ -401,10 +445,13 @@ pub fn run_application() -> windows::core::Result<()> {
             );
             core_ref.worker = Some(watcher.bridge.clone());
             core_ref.watcher = Some(watcher);
+            core_ref.purge_expired_history();
+            let has_initial_items = core_ref.state.live_count() > 0;
 
             let _ = RegisterHotKey(msg_hwnd, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT, 0x54);
             let _ = AddClipboardFormatListener(msg_hwnd);
             set_hover_timer_interval(&mut core_ref.panel, 250);
+            SetTimer(msg_hwnd, ID_TIMER_AUTO_CLEAR, AUTO_CLEAR_INTERVAL_MS, None);
 
             if has_initial_items {
                 SetTimer(panel_hwnd, ID_TIMER_STARTUP_PEEK, 600, None);
@@ -575,6 +622,7 @@ fn handle_worker_events(core: &mut AppCore) {
                 }
                 sound::play_tink(core.config.data.sound_on);
                 core.state.clear_selected_screenshots(now_unix_secs());
+                core.save_state();
                 if core.panel.is_revealed {
                     render_and_present(core);
                     ensure_anim_running(&mut core.panel);
@@ -586,7 +634,16 @@ fn handle_worker_events(core: &mut AppCore) {
 }
 
 fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
-    let (is_zh, is_revealed, has_items, startup, inbox_mode, watch_clip, sound_on) = {
+    let (
+        is_zh,
+        is_revealed,
+        has_items,
+        startup,
+        inbox_mode,
+        watch_clip,
+        sound_on,
+        auto_clear_hours,
+    ) = {
         let Ok(core) = core_cell.try_borrow() else {
             return;
         };
@@ -598,6 +655,7 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
             core.config.data.inbox_mode,
             core.config.data.watch_clipboard,
             core.config.data.sound_on,
+            core.config.data.auto_clear_hours,
         )
     };
 
@@ -611,6 +669,11 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
     const CMD_CONTACT: usize = 1008;
     const CMD_ABOUT: usize = 1009;
     const CMD_QUIT: usize = 1010;
+    const CMD_CLEAR_OFF: usize = 1020;
+    const CMD_CLEAR_24H: usize = 1021;
+    const CMD_CLEAR_48H: usize = 1022;
+    const CMD_CLEAR_7D: usize = 1023;
+    const CMD_CLEAR_CUSTOM: usize = 1024;
 
     let cmd = unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
@@ -651,6 +714,65 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
             if is_zh { "自动收录剪贴板 (截图与文本)" } else { "Watch clipboard" },
         );
         add(chk(sound_on), CMD_SOUND, if is_zh { "音效提示" } else { "Sounds" });
+
+        let clear_label = format_auto_clear_label(auto_clear_hours, is_zh);
+        if let Ok(hsub) = CreatePopupMenu() {
+            let add_sub = |flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
+                           id: usize,
+                           text: &str| {
+                let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = AppendMenuW(hsub, flags, id, PCWSTR(w.as_ptr()));
+            };
+            let is_custom = !matches!(auto_clear_hours, 0 | 24 | 48 | 168);
+            add_sub(
+                chk(auto_clear_hours == 24),
+                CMD_CLEAR_24H,
+                if is_zh { "24 小时" } else { "24 hours" },
+            );
+            add_sub(
+                chk(auto_clear_hours == 48),
+                CMD_CLEAR_48H,
+                if is_zh { "48 小时（默认）" } else { "48 hours (Default)" },
+            );
+            add_sub(
+                chk(auto_clear_hours == 168),
+                CMD_CLEAR_7D,
+                if is_zh { "7 天" } else { "7 days" },
+            );
+            let custom_lbl = if is_custom {
+                if is_zh {
+                    format!("自定义（{clear_label}）...")
+                } else {
+                    format!("Custom ({clear_label})...")
+                }
+            } else if is_zh {
+                "自定义...".to_string()
+            } else {
+                "Custom...".to_string()
+            };
+            add_sub(chk(is_custom), CMD_CLEAR_CUSTOM, &custom_lbl);
+            let _ = AppendMenuW(hsub, MF_SEPARATOR, 0, PCWSTR::null());
+            add_sub(
+                chk(auto_clear_hours == 0),
+                CMD_CLEAR_OFF,
+                if is_zh { "不自动清除" } else { "Never (Off)" },
+            );
+            let _ = AppendMenuW(hsub, MF_SEPARATOR, 0, PCWSTR::null());
+            add_sub(
+                MF_STRING | MF_DISABLED | MF_GRAYED,
+                0,
+                if is_zh { "复制使用后自动顺延计时" } else { "Timer resets when copied" },
+            );
+
+            let parent_lbl = if is_zh {
+                format!("自动清除历史（{clear_label}）")
+            } else {
+                format!("Auto-clear history ({clear_label})")
+            };
+            let pw: Vec<u16> = parent_lbl.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = AppendMenuW(hmenu, MF_STRING | MF_POPUP, hsub.0 as usize, PCWSTR(pw.as_ptr()));
+        }
+
         add(
             MF_STRING,
             CMD_OPEN_DIR,
@@ -729,6 +851,33 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
                 core.config.save();
             }
         }
+        CMD_CLEAR_OFF => {
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                core.set_auto_clear_hours(0);
+            }
+        }
+        CMD_CLEAR_24H => {
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                core.set_auto_clear_hours(24);
+            }
+        }
+        CMD_CLEAR_48H => {
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                core.set_auto_clear_hours(48);
+            }
+        }
+        CMD_CLEAR_7D => {
+            if let Ok(mut core) = core_cell.try_borrow_mut() {
+                core.set_auto_clear_hours(168);
+            }
+        }
+        CMD_CLEAR_CUSTOM => {
+            if let Some(hours) = dialog::prompt_custom_auto_clear_hours(auto_clear_hours, is_zh) {
+                if let Ok(mut core) = core_cell.try_borrow_mut() {
+                    core.set_auto_clear_hours(hours);
+                }
+            }
+        }
         CMD_OPEN_DIR => {
             shell_ops::open_file(&get_inbox_dir());
         }
@@ -762,6 +911,7 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
                  • 鼠标移至屏幕顶部滑下，移开自动收起。\n\
                  • 便签卡片：收纳最近 20 条文本，单点即复制，支持多选合并。\n\
                  • 截图相框：支持多选批量复制与纵向拼长图。\n\
+                 • 自动清理：默认 48 小时清除未使用历史，复制使用自动顺延。\n\
                  • 全局快捷键：Ctrl+Alt+T"
             } else {
                 "ClipLine for Windows v2.0.0 Native\n\n\
@@ -770,6 +920,7 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
                  Original project: alejandrobujan/tendedero\n\n\
                  • Native Rust + Win32 + Direct2D edition.\n\
                  • Rest pointer at top edge to reveal; move away to hide.\n\
+                 • Auto-clear unused history (48h default, resets when copied).\n\
                  • Shortcut: Ctrl+Alt+T"
             };
             let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -928,6 +1079,19 @@ pub unsafe extern "system" fn msg_wnd_proc(
             LRESULT(0)
         }
 
+        WM_TIMER => {
+            if wparam.0 == ID_TIMER_AUTO_CLEAR {
+                if let Ok(mut core) = core_cell.try_borrow_mut() {
+                    if core.purge_expired_history() && core.panel.is_revealed {
+                        clamp_panel_scroll(&mut core);
+                        render_and_present(&mut core);
+                        ensure_anim_running(&mut core.panel);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -1044,6 +1208,7 @@ mod tests {
             if taskbar_msg != 0 {
                 let _ = SendMessageW(msg_hwnd, taskbar_msg, WPARAM(0), LPARAM(0));
             }
+            let _ = SendMessageW(msg_hwnd, WM_TIMER, WPARAM(ID_TIMER_AUTO_CLEAR), LPARAM(0));
             let _ = SendMessageW(msg_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
 
             let _ = SendMessageW(toast_hwnd, WM_SETCURSOR, WPARAM(0), LPARAM(0));
@@ -1074,6 +1239,7 @@ mod tests {
             ("src/app.rs", include_str!("app.rs")),
             ("src/panel.rs", include_str!("panel.rs")),
             ("src/toast.rs", include_str!("toast.rs")),
+            ("src/dialog.rs", include_str!("dialog.rs")),
         ];
 
         for (name, src) in modules {

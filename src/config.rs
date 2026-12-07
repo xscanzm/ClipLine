@@ -11,12 +11,17 @@ use windows::Win32::System::Registry::{
 
 pub const APP_NAME: &str = "ClipLine";
 pub const REG_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const DEFAULT_AUTO_CLEAR_HOURS: u32 = 48;
+pub const MIN_AUTO_CLEAR_HOURS: u32 = 1;
+pub const MAX_AUTO_CLEAR_HOURS: u32 = 24 * 365;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SnippetRecord {
     pub id: String,
     pub text: String,
     pub time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_time: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -25,6 +30,8 @@ pub struct StoredV2 {
     pub screenshots: Vec<String>,
     #[serde(default)]
     pub snippets: Vec<SnippetRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub screenshot_last_used: BTreeMap<String, f64>,
 }
 
 fn default_true() -> bool {
@@ -38,6 +45,27 @@ fn default_language() -> String {
 }
 fn default_max_screenshots() -> usize {
     10
+}
+fn default_auto_clear_hours() -> u32 {
+    DEFAULT_AUTO_CLEAR_HOURS
+}
+
+pub fn format_auto_clear_label(hours: u32, is_zh: bool) -> String {
+    if hours == 0 {
+        return if is_zh { "已关闭" } else { "Off" }.to_string();
+    }
+    match (hours, is_zh) {
+        (24, true) => "24 小时".to_string(),
+        (24, false) => "24h".to_string(),
+        (48, true) => "48 小时".to_string(),
+        (48, false) => "48h".to_string(),
+        (168, true) => "7 天".to_string(),
+        (168, false) => "7d".to_string(),
+        (h, true) if h > 48 && h % 24 == 0 => format!("{} 天", h / 24),
+        (h, false) if h > 48 && h % 24 == 0 => format!("{}d", h / 24),
+        (h, true) => format!("{h} 小时"),
+        (h, false) => format!("{h}h"),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +88,8 @@ pub struct ConfigData {
     pub language: String,
     #[serde(default = "default_max_screenshots")]
     pub max_screenshots: usize,
+    #[serde(default = "default_auto_clear_hours")]
+    pub auto_clear_hours: u32,
     #[serde(default)]
     pub stored_items: Vec<String>,
     #[serde(default)]
@@ -82,6 +112,7 @@ impl Default for ConfigData {
             hotkey: default_hotkey(),
             language: default_language(),
             max_screenshots: default_max_screenshots(),
+            auto_clear_hours: DEFAULT_AUTO_CLEAR_HOURS,
             stored_items: Vec::new(),
             welcomed: false,
             stored_v2: None,
@@ -166,6 +197,9 @@ impl Config {
             if let Ok(content) = fs::read_to_string(&config_file) {
                 if let Ok(parsed) = serde_json::from_str::<ConfigData>(&content) {
                     data = parsed;
+                    if data.auto_clear_hours > MAX_AUTO_CLEAR_HOURS {
+                        data.auto_clear_hours = MAX_AUTO_CLEAR_HOURS;
+                    }
                 }
             }
         }
@@ -321,19 +355,45 @@ mod tests {
         assert!(cfg.data.inbox_mode);
         assert!(!cfg.data.watch_pictures);
         assert!(cfg.data.watch_desktop);
+        assert_eq!(cfg.data.auto_clear_hours, 48);
         assert_eq!(cfg.data.stored_items, vec!["C:\\old.png".to_string()]);
         assert_eq!(cfg.data.extra.get("custom_unknown_flag").and_then(|v| v.as_i64()), Some(42));
         let sv2 = cfg.data.stored_v2.as_ref().unwrap();
         assert_eq!(sv2.screenshots, vec!["C:\\shot1.png".to_string()]);
         assert_eq!(sv2.snippets.len(), 1);
         assert_eq!(sv2.snippets[0].text, "hello world");
+        assert_eq!(sv2.snippets[0].last_used_time, None);
 
         cfg.data.sound_on = true;
         cfg.save();
 
         let reloaded = Config::load_from_file(dir.clone(), file);
         assert!(reloaded.data.sound_on);
+        assert_eq!(reloaded.data.auto_clear_hours, 48);
         assert_eq!(reloaded.data.extra.get("custom_unknown_flag").and_then(|v| v.as_i64()), Some(42));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_clear_label_and_clamping() {
+        assert_eq!(format_auto_clear_label(0, true), "已关闭");
+        assert_eq!(format_auto_clear_label(0, false), "Off");
+        assert_eq!(format_auto_clear_label(24, true), "24 小时");
+        assert_eq!(format_auto_clear_label(24, false), "24h");
+        assert_eq!(format_auto_clear_label(48, true), "48 小时");
+        assert_eq!(format_auto_clear_label(48, false), "48h");
+        assert_eq!(format_auto_clear_label(168, true), "7 天");
+        assert_eq!(format_auto_clear_label(168, false), "7d");
+        assert_eq!(format_auto_clear_label(72, true), "3 天");
+        assert_eq!(format_auto_clear_label(72, false), "3d");
+        assert_eq!(format_auto_clear_label(12, true), "12 小时");
+        assert_eq!(format_auto_clear_label(12, false), "12h");
+
+        let dir = temp_dir("clamp");
+        let file = dir.join("settings.json");
+        fs::write(&file, r#"{"auto_clear_hours": 999999}"#).unwrap();
+        let cfg = Config::load_from_file(dir.clone(), file);
+        assert_eq!(cfg.data.auto_clear_hours, MAX_AUTO_CLEAR_HOURS);
         let _ = fs::remove_dir_all(&dir);
     }
 }

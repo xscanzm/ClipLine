@@ -153,6 +153,7 @@ pub struct TextSnippet {
     pub id: String,
     pub text: String,
     pub time: f64,
+    pub last_used_time: f64,
     pub is_url: bool,
 }
 
@@ -161,12 +162,19 @@ impl TextSnippet {
         let trimmed = text.trim();
         let lower = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
         let is_url = lower.starts_with("http://") || lower.starts_with("https://");
+        let ts = timestamp.unwrap_or_else(now_unix_secs);
         Self {
             id: snippet_id.unwrap_or_else(new_uuid_v4),
             text,
-            time: timestamp.unwrap_or_else(now_unix_secs),
+            time: ts,
+            last_used_time: ts,
             is_url,
         }
+    }
+
+    pub fn with_last_used(mut self, last_used: Option<f64>) -> Self {
+        self.last_used_time = last_used.unwrap_or(self.time);
+        self
     }
 
     pub fn time_ago_str(&self, now: f64) -> String {
@@ -196,6 +204,7 @@ pub struct CardItem {
     pub path: Option<PathBuf>,
     #[allow(dead_code)]
     pub created_time: f64,
+    pub last_used_time: f64,
 
     // Tilt & Physics
     pub tilt: f32,
@@ -245,11 +254,13 @@ pub struct CardItem {
 
 impl CardItem {
     pub fn new_note(card_index: usize) -> Self {
+        let now = now_unix_secs();
         Self {
             id: new_uuid_v4(),
             kind: CardKind::Note,
             path: None,
-            created_time: now_unix_secs(),
+            created_time: now,
+            last_used_time: now,
             tilt: rand_range_f32(-2.2, 2.2),
             swing: 16.0,
             swing_velocity: 0.0,
@@ -286,11 +297,13 @@ impl CardItem {
 
     pub fn new_screenshot(path: PathBuf, thumb: ThumbBitmap, photo_w: f32, photo_h: f32) -> Self {
         let (card_w, card_h) = calculate_card_size(photo_w, photo_h);
+        let now = now_unix_secs();
         Self {
             id: new_uuid_v4(),
             kind: CardKind::Screenshot,
             path: Some(path),
-            created_time: now_unix_secs(),
+            created_time: now,
+            last_used_time: now,
             tilt: rand_range_f32(-2.2, 2.2),
             swing: 16.0,
             swing_velocity: 0.0,
@@ -323,6 +336,11 @@ impl CardItem {
             thumb: Some(thumb),
             thumb_gen: 1,
         }
+    }
+
+    pub fn with_last_used_time(mut self, ts: f64) -> Self {
+        self.last_used_time = ts;
+        self
     }
 
     pub fn set_thumbnail(&mut self, thumb: ThumbBitmap, photo_w: f32, photo_h: f32) {

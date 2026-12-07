@@ -293,6 +293,9 @@ pub fn render_and_present(core: &mut AppCore) {
 
 pub fn reveal_panel(core: &mut AppCore, pinned: bool, peek_seconds: f32) {
     crate::toast::dismiss_toast(core);
+    if core.purge_expired_history() {
+        clamp_panel_scroll(core);
+    }
     let mut pt = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut pt);
@@ -667,7 +670,7 @@ fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
 
     if let Some((item_id, row_idx)) = drag_payload {
         enum DragData {
-            Text(String),
+            Text { snip_id: Option<String>, text: String },
             File(std::path::PathBuf),
             None,
         }
@@ -677,15 +680,18 @@ fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
             };
             match core.state.find_card(&item_id) {
                 Some(c) if c.is_note() => {
-                    let txt = row_idx
+                    let snip = row_idx
                         .and_then(|ri| c.snippets.get(ri))
-                        .or_else(|| c.snippets.first())
-                        .map(|s| s.text.clone())
-                        .unwrap_or_default();
+                        .or_else(|| c.snippets.first());
+                    let txt = snip.map(|s| s.text.clone()).unwrap_or_default();
+                    let sid = snip.map(|s| s.id.clone());
                     if txt.is_empty() {
                         DragData::None
                     } else {
-                        DragData::Text(txt)
+                        DragData::Text {
+                            snip_id: sid,
+                            text: txt,
+                        }
                     }
                 }
                 Some(c) => match &c.path {
@@ -696,14 +702,14 @@ fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
             }
         };
 
-        match data {
-            DragData::Text(t) => drag_drop::start_text_drag(&t),
+        let (dropped, dropped_snip_id, is_shot_drop) = match data {
+            DragData::Text { snip_id, text } => (drag_drop::start_text_drag(&text), snip_id, false),
             DragData::File(p) => {
                 let dib = imaging::image_file_to_dib_bytes(&p);
-                drag_drop::start_file_drag(p, dib);
+                (drag_drop::start_file_drag(p, dib), None, true)
             }
-            DragData::None => {}
-        }
+            DragData::None => (false, None, false),
+        };
 
         let Ok(mut core) = core_cell.try_borrow_mut() else {
             return;
@@ -712,7 +718,18 @@ fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
             c.dragging = false;
         }
         core.state.dragging_id = None;
-        if core.state.prune_missing_screenshots() {
+        let mut need_save = core.state.prune_missing_screenshots();
+        if dropped {
+            let now = now_unix_secs();
+            if is_shot_drop && core.state.touch_screenshot(&item_id, now) {
+                need_save = true;
+            } else if let Some(sid) = dropped_snip_id {
+                if core.state.touch_snippet(&sid, now) {
+                    need_save = true;
+                }
+            }
+        }
+        if need_save {
             core.save_state();
         }
         render_and_present(&mut core);
