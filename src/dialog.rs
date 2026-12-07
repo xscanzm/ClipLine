@@ -369,9 +369,9 @@ pub fn prompt_custom_auto_clear_hours(current_hours: u32, is_zh: bool) -> Option
         };
 
         let prompt_txt = if is_zh {
-            "超过以下时长未使用的历史将自动清除："
+            "超过以下时长未使用的截图与文本将自动清除："
         } else {
-            "Auto-clear unused history items after:"
+            "Auto-clear unused shots & text after:"
         };
         spawn_ctrl(
             w!("STATIC"),

@@ -178,7 +178,7 @@ impl TextSnippet {
     }
 
     pub fn time_ago_str(&self, now: f64) -> String {
-        let diff = (now - self.time).max(0.0);
+        let diff = (now - self.last_used_time).max(0.0);
         if diff < 60.0 {
             "刚刚".to_string()
         } else if diff < 3600.0 {
@@ -554,5 +554,17 @@ mod tests {
         }
         assert!(!card.update_physics(0.016, now + 5.0));
         assert_eq!(card.swing, 0.0);
+    }
+
+    #[test]
+    fn time_ago_reflects_last_used_after_copy_renewal() {
+        let now = 2_000_000_000.0;
+        let created = now - 42.0 * 3600.0;
+        let mut snip = TextSnippet::new("hello".into(), Some(created), None);
+        assert_eq!(snip.time_ago_str(now), "1d");
+
+        snip.last_used_time = now;
+        assert_eq!(snip.time_ago_str(now), "刚刚");
+        assert!((snip.time - created).abs() < 1e-6);
     }
 }

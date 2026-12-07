@@ -761,7 +761,7 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
             add_sub(
                 MF_STRING | MF_DISABLED | MF_GRAYED,
                 0,
-                if is_zh { "复制使用后自动顺延计时" } else { "Timer resets when copied" },
+                if is_zh { "截图与文本通用 · 复制使用自动顺延" } else { "Shots & text · Copy resets timer" },
             );
 
             let parent_lbl = if is_zh {
