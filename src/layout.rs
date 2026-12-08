@@ -1,5 +1,7 @@
+use crate::memo::{parse_memo_lines, MemoLineKind};
 use crate::model::{
-    CardItem, HEADER_HEIGHT, PIN_ABOVE, PIN_HEIGHT, PIN_OVERLAP, PIN_WIDTH, ROW_HEIGHT,
+    CardItem, HEADER_HEIGHT, MEMO_ROW_HEIGHT, PIN_ABOVE, PIN_HEIGHT, PIN_OVERLAP, PIN_WIDTH,
+    ROW_HEIGHT,
 };
 use crate::state::LineState;
 
@@ -241,7 +243,7 @@ pub fn compute_card_layouts(cards: &[&CardItem], width: f32, scroll_x: f32) -> V
         let card_top = anchor_y + (PIN_HEIGHT - PIN_OVERLAP) - PIN_ABOVE;
         let card_left = anchor_x - item.card_w * 0.5;
         let card_rect = Rect::from_xywh(card_left, card_top, item.card_w, item.card_h);
-        let cross_rect = if item.is_note() {
+        let cross_rect = if item.is_note() || item.is_memo() {
             Rect::from_xywh(card_left + item.card_w - 20.0, card_top + 3.5, 16.0, 16.0)
         } else {
             Rect::from_xywh(card_left + 5.0, card_top + 5.0, 22.0, 22.0)
@@ -292,6 +294,51 @@ pub fn sync_card_anchors(state: &mut LineState, width: f32, scroll_x: f32) {
             c.anchor_x = Some(ax);
         }
     }
+}
+
+pub fn get_new_memo_btn_rect(width: f32) -> Rect {
+    let x = 18.0;
+    let y = rope_y_at(58.0, width) + 12.0;
+    Rect::from_xywh(x, y, 78.0, 28.0)
+}
+
+pub fn get_memo_header_buttons(card_rect: Rect) -> (Rect, Rect, Rect) {
+    let y = card_rect.top + 3.5;
+    let close = Rect::from_xywh(card_rect.right - 20.0, y, 16.0, 16.0);
+    let copy = Rect::from_xywh(close.left - 19.0, y, 16.0, 16.0);
+    let pin = Rect::from_xywh(copy.left - 19.0, y, 16.0, 16.0);
+    (pin, copy, close)
+}
+
+pub fn get_memo_body_rect(card_rect: Rect) -> Rect {
+    Rect::from_xywh(
+        card_rect.left + 8.0,
+        card_rect.top + HEADER_HEIGHT + 4.0,
+        card_rect.width() - 16.0,
+        (card_rect.height() - HEADER_HEIGHT - 12.0).max(20.0),
+    )
+}
+
+pub fn hit_test_memo_checkbox(item: &CardItem, local_pt: Pt, card_rect: Rect) -> Option<usize> {
+    if !item.is_memo() {
+        return None;
+    }
+    let body = get_memo_body_rect(card_rect);
+    if !body.contains(local_pt) {
+        return None;
+    }
+    let lines = parse_memo_lines(&item.memo_content);
+    let max_rows = (body.height() / MEMO_ROW_HEIGHT).floor().max(1.0) as usize;
+    for (vis_idx, line) in lines.iter().take(max_rows).enumerate() {
+        if matches!(line.kind, MemoLineKind::Todo { .. }) {
+            let row_y = body.top + (vis_idx as f32) * MEMO_ROW_HEIGHT;
+            let hit_box = Rect::from_xywh(body.left - 2.0, row_y + 1.0, 18.0, MEMO_ROW_HEIGHT - 2.0);
+            if hit_box.contains(local_pt) {
+                return Some(line.line_idx);
+            }
+        }
+    }
+    None
 }
 
 pub fn get_shot_check_rect(card_rect: Rect) -> Rect {
@@ -391,6 +438,7 @@ pub fn hit_test_row(card: &CardItem, local_pt: Pt, card_rect: Rect) -> (Option<u
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitPart {
+    NewMemoBtn,
     ShotCapsuleCopy,
     ShotCapsuleStitch,
     ShotCapsuleClose,
@@ -401,6 +449,9 @@ pub enum HitPart {
     NoteBtnSelect,
     NoteBtnAll,
     NoteBtnExit,
+    MemoBtnPin,
+    MemoBtnCopy,
+    MemoCheckbox,
     ShotCheck,
     Cross,
     Card,
@@ -421,6 +472,16 @@ pub fn hit_test(
     width: f32,
     selected_shot_count: usize,
 ) -> Option<HitResult> {
+    let new_memo_rect = get_new_memo_btn_rect(width);
+    if new_memo_rect.is_valid() && new_memo_rect.contains(pt) {
+        return Some(HitResult {
+            card_id: None,
+            part: HitPart::NewMemoBtn,
+            row_idx: None,
+            is_row_del: false,
+        });
+    }
+
     let (tot_shot, copy_shot, stitch_shot, close_shot) = get_shot_capsule_rects(selected_shot_count, width);
     if tot_shot.is_valid() && tot_shot.contains(pt) {
         let part = if copy_shot.contains(pt) {
@@ -493,7 +554,7 @@ pub fn hit_test(
             }
         }
 
-        if !it.is_note() {
+        if it.is_screenshot() {
             let chk_rect = get_shot_check_rect(layout.card_rect);
             if (it.hovered || it.selected || has_any_selected) && chk_rect.contains(local_pt) {
                 return Some(HitResult {
@@ -505,7 +566,27 @@ pub fn hit_test(
             }
         }
 
-        if layout.cross_rect.contains(local_pt) && (it.hovered || it.is_note()) {
+        if it.is_memo() {
+            let (pin_rect, copy_rect, _) = get_memo_header_buttons(layout.card_rect);
+            if pin_rect.contains(local_pt) {
+                return Some(HitResult {
+                    card_id: Some(it.id.clone()),
+                    part: HitPart::MemoBtnPin,
+                    row_idx: None,
+                    is_row_del: false,
+                });
+            }
+            if copy_rect.contains(local_pt) {
+                return Some(HitResult {
+                    card_id: Some(it.id.clone()),
+                    part: HitPart::MemoBtnCopy,
+                    row_idx: None,
+                    is_row_del: false,
+                });
+            }
+        }
+
+        if layout.cross_rect.contains(local_pt) && (it.hovered || it.is_note() || it.is_memo()) {
             return Some(HitResult {
                 card_id: Some(it.id.clone()),
                 part: HitPart::Cross,
@@ -523,6 +604,17 @@ pub fn hit_test(
                     row_idx,
                     is_row_del: is_del,
                 });
+            }
+            if it.is_memo() {
+                let chk_line = hit_test_memo_checkbox(it, local_pt, layout.card_rect);
+                if let Some(line_idx) = chk_line {
+                    return Some(HitResult {
+                        card_id: Some(it.id.clone()),
+                        part: HitPart::MemoCheckbox,
+                        row_idx: Some(line_idx),
+                        is_row_del: false,
+                    });
+                }
             }
             return Some(HitResult {
                 card_id: Some(it.id.clone()),
@@ -600,5 +692,46 @@ mod tests {
         );
 
         let _ = TextSnippet::new("x".into(), None, None);
+    }
+
+    #[test]
+    fn memo_header_checkbox_and_new_btn_hit_tests() {
+        let mut line = LineState::default();
+        line.hang_text("clip text");
+        let memo_id = line.add_memo("主题标题\n☐ 买咖啡\n☑ 回邮件".to_string(), 0);
+        line.memos[0].tilt = 0.0;
+        line.memos[0].swing = 0.0;
+        line.note_card_1.tilt = 0.0;
+        line.note_card_1.swing = 0.0;
+
+        let cards = line.visible_cards();
+        assert_eq!(cards.len(), 2);
+        assert!(cards[0].is_memo());
+        let layouts = compute_card_layouts(&cards, 1920.0, 0.0);
+
+        let new_btn = get_new_memo_btn_rect(1920.0);
+        assert_eq!(
+            hit_test(Pt::new(new_btn.center_x(), new_btn.center_y()), &cards, &layouts, 1920.0, 0)
+                .unwrap()
+                .part,
+            HitPart::NewMemoBtn
+        );
+
+        let (pin_r, copy_r, close_r) = get_memo_header_buttons(layouts[0].card_rect);
+        let h_pin = hit_test(Pt::new(pin_r.center_x(), pin_r.center_y()), &cards, &layouts, 1920.0, 0).unwrap();
+        assert_eq!(h_pin.part, HitPart::MemoBtnPin);
+        assert_eq!(h_pin.card_id.as_deref(), Some(memo_id.as_str()));
+
+        let h_copy = hit_test(Pt::new(copy_r.center_x(), copy_r.center_y()), &cards, &layouts, 1920.0, 0).unwrap();
+        assert_eq!(h_copy.part, HitPart::MemoBtnCopy);
+
+        let h_close = hit_test(Pt::new(close_r.center_x(), close_r.center_y()), &cards, &layouts, 1920.0, 0).unwrap();
+        assert_eq!(h_close.part, HitPart::Cross);
+
+        let body = get_memo_body_rect(layouts[0].card_rect);
+        let chk_pt = Pt::new(body.left + 6.0, body.top + MEMO_ROW_HEIGHT * 1.5);
+        let h_chk = hit_test(chk_pt, &cards, &layouts, 1920.0, 0).unwrap();
+        assert_eq!(h_chk.part, HitPart::MemoCheckbox);
+        assert_eq!(h_chk.row_idx, Some(1));
     }
 }

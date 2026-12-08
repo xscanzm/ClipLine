@@ -225,6 +225,10 @@ impl Config {
         }
     }
 
+    pub fn notes_file(&self) -> PathBuf {
+        self.config_dir.join("notes.json")
+    }
+
     pub fn is_zh(&self) -> bool {
         self.data.language != "en"
     }

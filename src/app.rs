@@ -31,6 +31,8 @@ use crate::clipboard::{self, ClipboardSnapshot};
 use crate::config::{format_auto_clear_label, get_inbox_dir, Config, MAX_AUTO_CLEAR_HOURS};
 use crate::dialog;
 use crate::imaging;
+use crate::memo::NotesStore;
+use crate::memo_win::{self, MemoWinManager};
 use crate::model::now_unix_secs;
 use crate::panel::{
     clamp_panel_scroll, ensure_anim_running, register_and_create_panel, render_and_present,
@@ -47,6 +49,7 @@ use crate::watcher::{WatcherHandle, WorkerBridge, WorkerEvent, WM_APP_WORKER_EVE
 pub const HOTKEY_TOGGLE: i32 = 1001;
 pub const HOTKEY_COPY_SEL: i32 = 1002;
 pub const HOTKEY_ESC_SEL: i32 = 1003;
+pub const HOTKEY_NEW_MEMO: i32 = 1004;
 
 pub const ID_TIMER_AUTO_CLEAR: usize = 2001;
 const AUTO_CLEAR_INTERVAL_MS: u32 = 5 * 60 * 1000;
@@ -76,12 +79,41 @@ pub struct AppCore {
     pub last_self_seq: u32,
     pub worker: Option<WorkerBridge>,
     pub watcher: Option<WatcherHandle>,
+    pub memo_wins: MemoWinManager,
     pub quitting: bool,
 }
 
 impl AppCore {
     pub fn save_state(&mut self) {
         self.state.save_to_config(&mut self.config);
+    }
+
+    pub fn save_notes(&self) {
+        self.state
+            .to_notes_store()
+            .save_to_file(&self.config.notes_file());
+    }
+
+    pub fn copy_memo(&mut self, memo_id: &str) {
+        let content = self
+            .state
+            .memos
+            .iter()
+            .find(|m| m.id == memo_id && !m.falling)
+            .map(|m| m.memo_content.clone())
+            .unwrap_or_default();
+        if content.trim().is_empty() {
+            return;
+        }
+        if let Some(seq) = clipboard::copy_text(self.msg_hwnd, &content) {
+            self.last_self_seq = seq;
+        }
+        sound::play_tink(self.config.data.sound_on);
+        let now = now_unix_secs();
+        if let Some(m) = self.state.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
+            m.copied_time = now;
+            m.nudge(2.5);
+        }
     }
 
     pub fn is_card_in_inbox(&self, card_id: &str) -> bool {
@@ -156,7 +188,7 @@ impl AppCore {
         let path = self
             .state
             .find_card(card_id)
-            .filter(|c| !c.is_note())
+            .filter(|c| c.is_screenshot())
             .and_then(|c| c.path.clone());
         let Some(p) = path else {
             return;
@@ -267,28 +299,46 @@ impl AppCore {
     }
 
     pub fn discard_card(&mut self, card_id: &str, quietly: bool) {
-        let is_note = self.state.find_card(card_id).map(|c| c.is_note()).unwrap_or(false);
-        if is_note {
-            self.drop_card_only(card_id, quietly);
-            return;
-        }
-        if self.is_card_in_inbox(card_id) {
-            if let Some(p) = self.state.find_card(card_id).and_then(|c| c.path.clone()) {
-                if p.exists() {
-                    self.recycle_paths(vec![p]);
+        let card_info = self
+            .state
+            .find_card(card_id)
+            .map(|c| (c.is_memo(), c.is_note()));
+        match card_info {
+            Some((true, _)) => {
+                if self.state.drop_memo(card_id) {
+                    if !quietly {
+                        sound::play_pop(self.config.data.sound_on);
+                    }
+                    self.save_notes();
                 }
             }
-            if !quietly {
-                sound::play_trash(self.config.data.sound_on);
+            Some((_, true)) => {
+                self.drop_card_only(card_id, quietly);
             }
-            self.drop_card_only(card_id, true);
-        } else {
-            self.drop_card_only(card_id, quietly);
+            Some((false, false)) => {
+                if self.is_card_in_inbox(card_id) {
+                    if let Some(p) = self.state.find_card(card_id).and_then(|c| c.path.clone()) {
+                        if p.exists() {
+                            self.recycle_paths(vec![p]);
+                        }
+                    }
+                    if !quietly {
+                        sound::play_trash(self.config.data.sound_on);
+                    }
+                    self.drop_card_only(card_id, true);
+                } else {
+                    self.drop_card_only(card_id, quietly);
+                }
+            }
+            None => {}
         }
     }
 
     pub fn prepare_markup_action(&self, card_id: &str) -> Option<MarkupAction> {
         let card = self.state.find_card(card_id)?;
+        if card.is_memo() {
+            return None;
+        }
         if card.is_note() {
             let first = card.snippets.first()?;
             if first.is_url {
@@ -311,7 +361,7 @@ impl AppCore {
         let Some(p) = self
             .state
             .find_card(card_id)
-            .filter(|c| !c.is_note())
+            .filter(|c| c.is_screenshot())
             .and_then(|c| c.path.clone())
         else {
             return;
@@ -366,6 +416,8 @@ pub fn run_application() -> windows::core::Result<()> {
 
     let mut state = LineState::new(config.data.max_screenshots);
     state.restore_from_config(&config, imaging::load_thumbnail_from_file);
+    let notes_store = NotesStore::load_from_file(&config.notes_file());
+    state.restore_memos_from_store(&notes_store);
 
     let renderer = Renderer::new()?;
     let panel = PanelState::new();
@@ -383,6 +435,7 @@ pub fn run_application() -> windows::core::Result<()> {
         last_self_seq: clipboard::current_sequence_number(),
         worker: None,
         watcher: None,
+        memo_wins: MemoWinManager::default(),
         quitting: false,
     };
 
@@ -449,6 +502,7 @@ pub fn run_application() -> windows::core::Result<()> {
             let has_initial_items = core_ref.state.live_count() > 0;
 
             let _ = RegisterHotKey(msg_hwnd, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT, 0x54);
+            let _ = RegisterHotKey(msg_hwnd, HOTKEY_NEW_MEMO, MOD_CONTROL | MOD_ALT, 0x4E);
             let _ = AddClipboardFormatListener(msg_hwnd);
             set_hover_timer_interval(&mut core_ref.panel, 250);
             SetTimer(msg_hwnd, ID_TIMER_AUTO_CLEAR, AUTO_CLEAR_INTERVAL_MS, None);
@@ -458,6 +512,7 @@ pub fn run_application() -> windows::core::Result<()> {
             }
         }
         add_tray_icon(msg_hwnd, tray_icon);
+        memo_win::restore_pinned_desktop_memos(&*core_ptr);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -650,7 +705,7 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
         (
             core.config.is_zh(),
             core.panel.is_revealed,
-            core.state.live_count() > 0,
+            core.state.live_history_count() > 0,
             core.config.is_launch_at_login(),
             core.config.data.inbox_mode,
             core.config.data.watch_clipboard,
@@ -659,6 +714,7 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
         )
     };
 
+    const CMD_NEW_MEMO: usize = 1000;
     const CMD_TOGGLE: usize = 1001;
     const CMD_CLEAR: usize = 1002;
     const CMD_STARTUP: usize = 1003;
@@ -695,9 +751,18 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
             "Show line\tCtrl+Alt+T"
         };
         add(MF_STRING, CMD_TOGGLE, toggle_lbl);
+        add(
+            MF_STRING,
+            CMD_NEW_MEMO,
+            if is_zh { "新建便签\tCtrl+Alt+N" } else { "New sticky note\tCtrl+Alt+N" },
+        );
 
         let clear_flags = MF_STRING | if has_items { Default::default() } else { MF_DISABLED | MF_GRAYED };
-        add(clear_flags, CMD_CLEAR, if is_zh { "取下所有卡片" } else { "Take everything down" });
+        add(
+            clear_flags,
+            CMD_CLEAR,
+            if is_zh { "清空截图与剪贴历史" } else { "Clear shots & clipboard history" },
+        );
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -811,6 +876,23 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
     };
 
     match cmd {
+        CMD_NEW_MEMO => {
+            let new_id = if let Ok(mut core) = core_cell.try_borrow_mut() {
+                let id = core.state.add_memo(String::new(), 0);
+                core.save_notes();
+                if core.panel.is_revealed {
+                    clamp_panel_scroll(&mut core);
+                    render_and_present(&mut core);
+                    ensure_anim_running(&mut core.panel);
+                }
+                Some(id)
+            } else {
+                None
+            };
+            if let Some(id) = new_id {
+                memo_win::open_or_focus_memo_window(core_cell, &id, None);
+            }
+        }
         CMD_TOGGLE => {
             if let Ok(mut core) = core_cell.try_borrow_mut() {
                 toggle_panel(&mut core);
@@ -909,9 +991,10 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
                  原项目灵感：alejandrobujan/tendedero\n\n\
                  • Rust + Win32 + Direct2D 原生极速版，单文件免安装。\n\
                  • 鼠标移至屏幕顶部滑下，移开自动收起。\n\
-                 • 便签卡片：收纳最近 20 条文本，单点即复制，支持多选合并。\n\
+                 • 便签：支持多张彩色便签、待办打勾与一键贴到桌面（永不自动过期），快捷键 Ctrl+Alt+N。\n\
+                 • 剪贴文本：收纳最近 20 条复制文本，单点即复制，支持多选合并与固定为便签。\n\
                  • 截图相框：支持多选批量复制与纵向拼长图。\n\
-                 • 自动清理：默认 48 小时清除未使用历史，复制使用自动顺延。\n\
+                 • 自动清理：默认 48 小时清除未使用截图与剪贴文本，复制使用自动顺延。\n\
                  • 全局快捷键：Ctrl+Alt+T"
             } else {
                 "ClipLine for Windows v2.0.0 Native\n\n\
@@ -919,9 +1002,9 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
                  WeChat & RED: xscanzm\n\
                  Original project: alejandrobujan/tendedero\n\n\
                  • Native Rust + Win32 + Direct2D edition.\n\
-                 • Rest pointer at top edge to reveal; move away to hide.\n\
-                 • Auto-clear unused history (48h default, resets when copied).\n\
-                 • Shortcut: Ctrl+Alt+T"
+                 • Sticky Notes (checklists + pin to desktop, Ctrl+Alt+N).\n\
+                 • Clipboard Text & Screenshots (Ctrl+Alt+T).\n\
+                 • Auto-clear unused history (48h default, resets when copied)."
             };
             let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let body_w: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
@@ -942,7 +1025,7 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
 }
 
 fn quit_app(core_cell: &RefCell<AppCore>) {
-    let (msg_hwnd, panel_hwnd, toast_hwnd, watcher) = {
+    let (msg_hwnd, panel_hwnd, toast_hwnd, memo_hwnds, watcher) = {
         let Ok(mut core) = core_cell.try_borrow_mut() else {
             return;
         };
@@ -954,11 +1037,14 @@ fn quit_app(core_cell: &RefCell<AppCore>) {
             let _ = UnregisterHotKey(core.msg_hwnd, HOTKEY_TOGGLE);
             let _ = UnregisterHotKey(core.msg_hwnd, HOTKEY_COPY_SEL);
             let _ = UnregisterHotKey(core.msg_hwnd, HOTKEY_ESC_SEL);
+            let _ = UnregisterHotKey(core.msg_hwnd, HOTKEY_NEW_MEMO);
             let _ = RemoveClipboardFormatListener(core.msg_hwnd);
         }
+        core.save_notes();
         core.renderer.release_surface();
         core.toast.release_surface();
-        (core.msg_hwnd, core.panel.hwnd, core.toast.hwnd, core.watcher.take())
+        let m_hwnds = core.memo_wins.take_all_hwnds();
+        (core.msg_hwnd, core.panel.hwnd, core.toast.hwnd, m_hwnds, core.watcher.take())
     };
 
     unsafe {
@@ -968,6 +1054,11 @@ fn quit_app(core_cell: &RefCell<AppCore>) {
         w.shutdown();
     }
     unsafe {
+        for mh in memo_hwnds {
+            if !mh.0.is_null() {
+                let _ = DestroyWindow(mh);
+            }
+        }
         if !toast_hwnd.0.is_null() {
             let _ = DestroyWindow(toast_hwnd);
         }
@@ -1029,9 +1120,20 @@ pub unsafe extern "system" fn msg_wnd_proc(
         }
 
         WM_HOTKEY => {
+            let mut new_memo_to_open: Option<String> = None;
             if let Ok(mut core) = core_cell.try_borrow_mut() {
                 match wparam.0 as i32 {
                     HOTKEY_TOGGLE => toggle_panel(&mut core),
+                    HOTKEY_NEW_MEMO => {
+                        let id = core.state.add_memo(String::new(), 0);
+                        core.save_notes();
+                        if core.panel.is_revealed {
+                            clamp_panel_scroll(&mut core);
+                            render_and_present(&mut core);
+                            ensure_anim_running(&mut core.panel);
+                        }
+                        new_memo_to_open = Some(id);
+                    }
                     HOTKEY_COPY_SEL => {
                         if core.panel.is_revealed {
                             let note_id = [core.state.note_card_1.id.clone(), core.state.note_card_2.id.clone()]
@@ -1059,6 +1161,9 @@ pub unsafe extern "system" fn msg_wnd_proc(
                     }
                     _ => {}
                 }
+            }
+            if let Some(mid) = new_memo_to_open {
+                memo_win::open_or_focus_memo_window(core_cell, &mid, None);
             }
             LRESULT(0)
         }
@@ -1140,6 +1245,7 @@ mod tests {
                 last_self_seq: 0,
                 worker: None,
                 watcher: None,
+                memo_wins: MemoWinManager::default(),
                 quitting: false,
             };
 
@@ -1240,6 +1346,7 @@ mod tests {
             ("src/panel.rs", include_str!("panel.rs")),
             ("src/toast.rs", include_str!("toast.rs")),
             ("src/dialog.rs", include_str!("dialog.rs")),
+            ("src/memo_win.rs", include_str!("memo_win.rs")),
         ];
 
         for (name, src) in modules {

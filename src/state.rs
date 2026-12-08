@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use crate::config::{Config, SnippetRecord, StoredV2};
+use crate::memo::{toggle_checklist_line, DesktopRect, NotesStore};
 use crate::model::{now_unix_secs, CardItem, TextSnippet, ThumbBitmap};
 
 pub const MAX_SCREENSHOTS: usize = 10;
@@ -30,6 +31,7 @@ fn file_mtime_unix_secs(path: &Path, fallback: f64) -> f64 {
 }
 
 pub struct LineState {
+    pub memos: Vec<CardItem>,
     pub screenshots: Vec<CardItem>,
     pub text_snippets: Vec<TextSnippet>,
     pub note_card_1: CardItem,
@@ -48,6 +50,7 @@ impl Default for LineState {
 impl LineState {
     pub fn new(max_screenshots: usize) -> Self {
         Self {
+            memos: Vec::new(),
             screenshots: Vec::new(),
             text_snippets: Vec::new(),
             note_card_1: CardItem::new_note(0),
@@ -87,9 +90,13 @@ impl LineState {
     }
 
     /// Returns ordered immutable references of all visible cards on the rope:
-    /// Screenshots (left) -> Note Card #1 -> Note Card #2 -> Falling Notes.
+    /// Memos (leftmost) -> Screenshots -> Note Card #1 -> Note Card #2 -> Falling Notes.
     pub fn visible_cards(&self) -> Vec<&CardItem> {
-        let mut out = Vec::with_capacity(self.screenshots.len() + 2 + self.falling_notes.len());
+        let mut out =
+            Vec::with_capacity(self.memos.len() + self.screenshots.len() + 2 + self.falling_notes.len());
+        for m in &self.memos {
+            out.push(m);
+        }
         for s in &self.screenshots {
             out.push(s);
         }
@@ -108,7 +115,11 @@ impl LineState {
     pub fn visible_cards_mut(&mut self) -> Vec<&mut CardItem> {
         let has_note_1 = !self.text_snippets.is_empty();
         let has_note_2 = self.text_snippets.len() > PAGE_CAPACITY;
-        let mut out = Vec::with_capacity(self.screenshots.len() + 2 + self.falling_notes.len());
+        let mut out =
+            Vec::with_capacity(self.memos.len() + self.screenshots.len() + 2 + self.falling_notes.len());
+        for m in &mut self.memos {
+            out.push(m);
+        }
         for s in &mut self.screenshots {
             out.push(s);
         }
@@ -124,7 +135,7 @@ impl LineState {
         out
     }
 
-    pub fn live_count(&self) -> usize {
+    pub fn live_history_count(&self) -> usize {
         let shot_live = self.screenshots.iter().filter(|s| !s.falling).count();
         let note_live = if self.text_snippets.is_empty() {
             0
@@ -134,6 +145,11 @@ impl LineState {
             1
         };
         shot_live + note_live
+    }
+
+    pub fn live_count(&self) -> usize {
+        let memo_live = self.memos.iter().filter(|m| !m.falling).count();
+        memo_live + self.live_history_count()
     }
 
     pub fn find_card(&self, card_id: &str) -> Option<&CardItem> {
@@ -262,6 +278,100 @@ impl LineState {
         false
     }
 
+    pub fn add_memo(&mut self, content: String, color_idx: u8) -> String {
+        let mut card = CardItem::new_memo(content, color_idx);
+        card.nudge(2.0);
+        let id = card.id.clone();
+        self.memos.insert(0, card);
+        id
+    }
+
+    pub fn update_memo_content(&mut self, memo_id: &str, content: String) -> bool {
+        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
+            m.update_memo_content(content);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_memo_color(&mut self, memo_id: &str, color_idx: u8) -> bool {
+        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
+            m.memo_color_idx = color_idx % 4;
+            m.memo_updated_time = now_unix_secs();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_memo_pinned(&mut self, memo_id: &str, pinned: bool) -> bool {
+        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
+            m.memo_pinned = pinned;
+            m.memo_updated_time = now_unix_secs();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_memo_topmost(&mut self, memo_id: &str, topmost: bool) -> bool {
+        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
+            m.memo_topmost = topmost;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_memo_desktop_rect(&mut self, memo_id: &str, rect: DesktopRect) -> bool {
+        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
+            m.memo_desktop_rect = Some(rect);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_memo_checklist_line(&mut self, memo_id: &str, line_idx: usize) -> Option<String> {
+        let m = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling)?;
+        let updated = toggle_checklist_line(&m.memo_content, line_idx)?;
+        m.update_memo_content(updated.clone());
+        m.nudge(1.8);
+        Some(updated)
+    }
+
+    pub fn remove_memo_immediately(&mut self, memo_id: &str) -> bool {
+        let prev = self.memos.len();
+        self.memos.retain(|m| m.id != memo_id);
+        self.memos.len() != prev
+    }
+
+    pub fn drop_memo(&mut self, memo_id: &str) -> bool {
+        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
+            m.falling = true;
+            m.fall_progress = 0.0;
+            return true;
+        }
+        false
+    }
+
+    pub fn to_notes_store(&self) -> NotesStore {
+        NotesStore {
+            version: 1,
+            memos: self
+                .memos
+                .iter()
+                .filter(|m| !m.falling)
+                .map(CardItem::to_memo_record)
+                .collect(),
+        }
+    }
+
+    pub fn restore_memos_from_store(&mut self, store: &NotesStore) {
+        self.memos = store.memos.iter().map(CardItem::from_memo_record).collect();
+    }
+
     pub fn clear_all_notes(&mut self) {
         self.text_snippets.clear();
         self.note_card_1 = CardItem::new_note(0);
@@ -289,11 +399,15 @@ impl LineState {
     }
 
     pub fn finalize_falling(&mut self) -> bool {
+        let prev_m = self.memos.len();
         let prev_s = self.screenshots.len();
         let prev_n = self.falling_notes.len();
+        self.memos.retain(|m| !(m.falling && m.fall_progress >= 1.0));
         self.screenshots.retain(|s| !(s.falling && s.fall_progress >= 1.0));
         self.falling_notes.retain(|n| !(n.falling && n.fall_progress >= 1.0));
-        self.screenshots.len() != prev_s || self.falling_notes.len() != prev_n
+        self.memos.len() != prev_m
+            || self.screenshots.len() != prev_s
+            || self.falling_notes.len() != prev_n
     }
 
     pub fn update_physics(&mut self, dt: f32, now: f64) -> bool {
@@ -710,6 +824,54 @@ mod tests {
         let mut fresh_line = LineState::default();
         fresh_line.hang_text("recent");
         assert!(fresh_line.purge_expired(now_unix_secs() + 10.0, 168).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memos_appear_leftmost_and_never_expire_or_clear_with_history() {
+        let dir = std::env::temp_dir().join(format!("clipline_memo_state_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot_path = dir.join("shot.png");
+        std::fs::write(&shot_path, b"png").unwrap();
+
+        let now = 2_000_000_000.0;
+        let mut line = LineState::default();
+        line.hang_text("clipboard item");
+        line.hang_screenshot(shot_path.clone(), dummy_thumb(), 136.0, 100.0);
+
+        let memo_id = line.add_memo("长期便签\n☐ 待办 1".to_string(), 2);
+        assert_eq!(line.memos.len(), 1);
+        line.memos[0].created_time = now - 500.0 * 3600.0;
+        line.memos[0].memo_updated_time = now - 500.0 * 3600.0;
+        line.memos[0].last_used_time = now - 500.0 * 3600.0;
+
+        // Visible cards must place memo leftmost ahead of screenshots and clipboard cards
+        let cards = line.visible_cards();
+        assert_eq!(cards.len(), 3);
+        assert!(cards[0].is_memo());
+        assert!(cards[1].is_screenshot());
+        assert!(cards[2].is_note());
+
+        // Expiring history at 48h or 24h must NEVER touch memos
+        let _ = line.purge_expired(now + 100.0 * 3600.0, 48);
+        assert_eq!(line.memos.len(), 1);
+        assert_eq!(line.screenshots.len(), 0);
+        assert_eq!(line.text_snippets.len(), 0);
+
+        // Clearing all history must NEVER touch memos
+        line.hang_text("clipboard item 2");
+        line.hang_screenshot(shot_path, dummy_thumb(), 136.0, 100.0);
+        assert_eq!(line.live_history_count(), 2);
+        line.clear_all();
+        assert_eq!(line.live_history_count(), 0);
+        assert_eq!(line.memos.len(), 1);
+        assert_eq!(line.live_count(), 1);
+
+        // Toggling memo checklist updates content cleanly
+        let toggled = line.toggle_memo_checklist_line(&memo_id, 1).unwrap();
+        assert!(toggled.contains("☑ 待办 1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

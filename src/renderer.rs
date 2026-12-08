@@ -39,12 +39,15 @@ use windows::Win32::Foundation::HWND;
 
 use crate::icons;
 use crate::layout::{
-    compute_card_layouts, get_list_rect, get_note_capsule_rects, get_note_header_buttons,
+    compute_card_layouts, get_list_rect, get_memo_body_rect, get_memo_header_buttons,
+    get_new_memo_btn_rect, get_note_capsule_rects, get_note_header_buttons,
     get_shot_capsule_rects, get_shot_check_rect, rope_y_at, sag_amount, CardLayout, HitPart,
     Mat2D, Rect, ROPE_TOP,
 };
+use crate::memo::{memo_palette, parse_memo_lines, MemoLineKind};
 use crate::model::{
-    CardItem, FRAME_INSET, FRAME_RADIUS, PIN_HEIGHT, PIN_OVERLAP, PIN_WIDTH, ROW_HEIGHT, Rgba,
+    CardItem, FRAME_INSET, FRAME_RADIUS, MEMO_ROW_HEIGHT, PIN_HEIGHT, PIN_OVERLAP, PIN_WIDTH,
+    ROW_HEIGHT, Rgba,
 };
 use crate::state::LineState;
 
@@ -142,6 +145,9 @@ pub struct TextFormats {
     pub capsule_lead: IDWriteTextFormat,
     pub btn: IDWriteTextFormat,
     pub btn_lead: IDWriteTextFormat,
+    pub card_header: IDWriteTextFormat,
+    pub memo_title: IDWriteTextFormat,
+    pub memo_body: IDWriteTextFormat,
     pub row: IDWriteTextFormat,
     pub row_bold: IDWriteTextFormat,
     pub row_cop: IDWriteTextFormat,
@@ -213,6 +219,9 @@ impl Renderer {
                 capsule_lead: make_fmt(8.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
                 btn: make_fmt(7.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
                 btn_lead: make_fmt(7.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
+                card_header: make_fmt(7.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
+                memo_title: make_fmt(8.6, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
+                memo_body: make_fmt(8.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
                 row: make_fmt(8.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
                 row_bold: make_fmt(8.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
                 row_cop: make_fmt(7.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
@@ -341,7 +350,7 @@ impl Renderer {
 
         unsafe {
             for card in &cards {
-                if !card.is_note() {
+                if card.is_screenshot() {
                     if let Some(thumb) = &card.thumb {
                         let need_upload = surf
                             .thumb_cache
@@ -396,6 +405,18 @@ impl Renderer {
 
             // 1. Parabolic Clothesline Rope
             paint_rope(&self.d2d_factory, rt, solid, width_dip);
+
+            // 1b. Top-left frosted "+ 便签" quick trigger pill
+            paint_new_memo_pill(
+                &self.dwrite_factory,
+                rt,
+                solid,
+                &self.round_cap_style,
+                &self.formats.capsule_lead,
+                width_dip,
+                hovered_part == Some(HitPart::NewMemoBtn),
+                is_zh,
+            );
 
             // 2. Empty hint or Cards
             if cards.is_empty() {
@@ -569,6 +590,37 @@ unsafe fn paint_rope(
     rt.SetTransform(&Matrix3x2::identity());
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_new_memo_pill(
+    dwrite: &IDWriteFactory,
+    rt: &ID2D1DCRenderTarget,
+    solid: &ID2D1SolidColorBrush,
+    round_cap: &ID2D1StrokeStyle,
+    fmt_lead: &IDWriteTextFormat,
+    width: f32,
+    hovered: bool,
+    is_zh: bool,
+) {
+    let rect = get_new_memo_btn_rect(width);
+    paint_capsule_shell(rt, solid, rect);
+    if hovered {
+        solid.SetColor(&col(59, 130, 246, 24));
+        rt.FillRoundedRectangle(
+            &d2d_rrect(rect.adjusted(1.5, 1.5, -1.5, -1.5), (rect.height() - 3.0) * 0.5),
+            solid,
+        );
+    }
+    solid.SetColor(&if hovered {
+        col(37, 99, 235, 255)
+    } else {
+        col(30, 41, 59, 245)
+    });
+    let label = if is_zh { "便签" } else { "Note" };
+    draw_icon_text_centered(dwrite, rt, solid, fmt_lead, rect, label, 9.5, 5.0, |ix, iy| {
+        icons::draw_icon_plus(rt, solid, round_cap, ix, iy, 3.8, 1.65);
+    });
+}
+
 unsafe fn paint_hint(
     dwrite: &IDWriteFactory,
     rt: &ID2D1DCRenderTarget,
@@ -578,9 +630,9 @@ unsafe fn paint_hint(
     is_zh: bool,
 ) {
     let text = if is_zh {
-        "截一张图或复制一段文字，它会挂在这里"
+        "截图、复制文字，或点左上角「+ 便签」开始记录"
     } else {
-        "Take a screenshot or copy text to hang here"
+        "Take a shot, copy text, or click + Note"
     };
     let wtext = to_wide(text);
     let Ok(layout): Result<IDWriteTextLayout, _> = dwrite.CreateTextLayout(&wtext, fmt, 800.0, 40.0) else {
@@ -661,12 +713,26 @@ unsafe fn paint_card(
 
     // A. Drop Shadow
     let shadow_rect = card_rect.adjusted(0.0, 5.0, 0.0, 5.0);
-    let shadow_radius = if item.is_note() { 10.0 } else { FRAME_RADIUS };
+    let shadow_radius = if item.is_note() || item.is_memo() { 10.0 } else { FRAME_RADIUS };
     solid.SetColor(&col(0, 0, 0, if item.hovered { 58 } else { 36 }));
     rt.FillRoundedRectangle(&d2d_rrect(shadow_rect, shadow_radius), solid);
 
     // B. Card Body
-    if item.is_note() {
+    if item.is_memo() {
+        paint_memo_card(
+            d2d,
+            _dwrite,
+            rt,
+            solid,
+            round_cap,
+            formats,
+            item,
+            card_rect,
+            hovered_id,
+            hovered_part,
+            is_zh,
+        );
+    } else if item.is_note() {
         paint_sticky_note(
             d2d,
             _dwrite,
@@ -748,7 +814,7 @@ unsafe fn paint_card(
     }
 
     // E. Checkbox on Screenshot Card
-    if !item.is_note() && !item.falling && (item.hovered || item.selected || has_any_selected_shot) {
+    if item.is_screenshot() && !item.falling && (item.hovered || item.selected || has_any_selected_shot) {
         let chk = get_shot_check_rect(card_rect);
         let ell = D2D1_ELLIPSE {
             point: pt2(chk.center_x(), chk.center_y()),
@@ -1119,7 +1185,19 @@ unsafe fn paint_sticky_note(
         rt.DrawGeometry(&fold_path, solid, 0.8, None);
     }
 
-    // 3. Header Buttons
+    // 3. Header Title + Buttons
+    let title_lbl = if is_zh { "剪贴文本" } else { "Clipboard" };
+    let title_rect = Rect::from_xywh(card_rect.left + 8.0, card_rect.top + 3.0, 86.0, 18.0);
+    solid.SetColor(&col_rgba(p.subtext));
+    rt.DrawText(
+        &to_wide(title_lbl),
+        &formats.card_header,
+        &d2d_rect(title_rect),
+        solid,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        Default::default(),
+    );
+
     let (btn1, btn2) = get_note_header_buttons(item, card_rect);
     let same_card = hovered_id == Some(item.id.as_str());
     if btn1.is_valid() {
@@ -1415,6 +1493,320 @@ unsafe fn paint_screenshot_card(
     rt.DrawRoundedRectangle(&inner_rr, solid, 0.6, None);
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_memo_card(
+    d2d: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
+    rt: &ID2D1DCRenderTarget,
+    solid: &ID2D1SolidColorBrush,
+    round_cap: &ID2D1StrokeStyle,
+    formats: &TextFormats,
+    item: &CardItem,
+    card_rect: Rect,
+    hovered_id: Option<&str>,
+    hovered_part: Option<HitPart>,
+    is_zh: bool,
+) {
+    let p = memo_palette(item.memo_color_idx);
+    let rr = d2d_rrect(card_rect, 12.0);
+
+    // 1. Paper body gradient & border
+    if let Some(bg) = make_linear_brush(
+        rt,
+        pt2(card_rect.left, card_rect.top),
+        pt2(card_rect.left, card_rect.bottom),
+        &[(0.0, col_rgba(p.bg_top)), (1.0, col_rgba(p.bg_bot))],
+    ) {
+        rt.FillRoundedRectangle(&rr, &bg);
+    }
+    solid.SetColor(&col_rgba(p.border));
+    rt.DrawRoundedRectangle(&rr, solid, 0.95, None);
+
+    // 2. Dog-ear Fold at Bottom-Right
+    let fold_size = 11.0;
+    let br_x = card_rect.right;
+    let br_y = card_rect.bottom;
+    if let Ok(fold_path) = d2d.CreatePathGeometry() {
+        if let Ok(sink) = fold_path.Open() {
+            sink.BeginFigure(
+                pt2(br_x - fold_size, br_y),
+                windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_FILLED,
+            );
+            sink.AddLine(pt2(br_x, br_y - fold_size));
+            sink.AddLine(pt2(br_x - fold_size, br_y - fold_size));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+        }
+        solid.SetColor(&col_rgba(p.fold));
+        rt.FillGeometry(&fold_path, solid, None);
+        solid.SetColor(&col_rgba(p.border));
+        rt.DrawGeometry(&fold_path, solid, 0.75, None);
+    }
+
+    // 3. Header: small memo icon + label ("便签" or "已贴桌面") + action buttons
+    let same_card = hovered_id == Some(item.id.as_str());
+    let (pin_rect, copy_rect, _) = get_memo_header_buttons(card_rect);
+
+    if item.memo_pinned {
+        solid.SetColor(&col_rgba(p.accent));
+        icons::draw_icon_pin(
+            d2d,
+            rt,
+            solid,
+            round_cap,
+            card_rect.left + 13.0,
+            card_rect.top + 11.5,
+            9.5,
+            true,
+        );
+    } else {
+        solid.SetColor(&col_rgba(p.accent));
+        icons::draw_icon_note(
+            rt,
+            solid,
+            round_cap,
+            card_rect.left + 13.0,
+            card_rect.top + 11.5,
+            9.5,
+        );
+    }
+
+    let hdr_lbl = if item.memo_pinned {
+        if is_zh { "已贴桌面" } else { "Pinned" }
+    } else if is_zh {
+        "便签"
+    } else {
+        "Note"
+    };
+    let hdr_rect = Rect::from_xywh(
+        card_rect.left + 21.0,
+        card_rect.top + 3.0,
+        (pin_rect.left - (card_rect.left + 23.0)).max(36.0),
+        18.0,
+    );
+    solid.SetColor(&if item.memo_pinned {
+        col_rgba(p.accent)
+    } else {
+        col_rgba(p.subtext)
+    });
+    rt.DrawText(
+        &to_wide(hdr_lbl),
+        &formats.card_header,
+        &d2d_rect(hdr_rect),
+        solid,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        Default::default(),
+    );
+
+    if item.hovered || item.memo_pinned {
+        let is_pin_hov = same_card && hovered_part == Some(HitPart::MemoBtnPin);
+        if is_pin_hov || item.memo_pinned {
+            let pr = d2d_rrect(pin_rect, 4.0);
+            solid.SetColor(&if is_pin_hov {
+                col(0, 0, 0, 22)
+            } else {
+                col(p.accent.r, p.accent.g, p.accent.b, 28)
+            });
+            rt.FillRoundedRectangle(&pr, solid);
+        }
+        solid.SetColor(&if item.memo_pinned || is_pin_hov {
+            col_rgba(p.accent)
+        } else {
+            col_rgba(p.subtext)
+        });
+        icons::draw_icon_pin(
+            d2d,
+            rt,
+            solid,
+            round_cap,
+            pin_rect.center_x(),
+            pin_rect.center_y(),
+            9.5,
+            item.memo_pinned,
+        );
+    }
+
+    if item.hovered {
+        let is_cp_hov = same_card && hovered_part == Some(HitPart::MemoBtnCopy);
+        if is_cp_hov {
+            solid.SetColor(&col(0, 0, 0, 22));
+            rt.FillRoundedRectangle(&d2d_rrect(copy_rect, 4.0), solid);
+        }
+        solid.SetColor(&if is_cp_hov {
+            col_rgba(p.text)
+        } else {
+            col_rgba(p.subtext)
+        });
+        icons::draw_icon_copy(
+            d2d,
+            rt,
+            solid,
+            round_cap,
+            copy_rect.center_x(),
+            copy_rect.center_y(),
+            9.5,
+        );
+    }
+
+    // Header divider line
+    solid.SetColor(&col_rgba(p.border));
+    rt.DrawLine(
+        pt2(card_rect.left + 6.0, card_rect.top + 23.0),
+        pt2(card_rect.right - 6.0, card_rect.top + 23.0),
+        solid,
+        0.6,
+        None,
+    );
+
+    // 4. Memo Body Lines (mixed plain text + interactive checkboxes)
+    let body = get_memo_body_rect(card_rect);
+    let lines = parse_memo_lines(&item.memo_content);
+    let has_visible_content = lines
+        .iter()
+        .any(|l| !l.text.is_empty() || matches!(l.kind, MemoLineKind::Todo { .. }));
+
+    if !has_visible_content {
+        solid.SetColor(&col_rgba(p.subtext));
+        let empty_lbl = if is_zh { "点击输入内容..." } else { "Click to write..." };
+        rt.DrawText(
+            &to_wide(empty_lbl),
+            &formats.memo_body,
+            &d2d_rect(Rect::from_xywh(body.left, body.top, body.width(), MEMO_ROW_HEIGHT)),
+            solid,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            Default::default(),
+        );
+        return;
+    }
+
+    let max_rows = (body.height() / MEMO_ROW_HEIGHT).floor().max(1.0) as usize;
+    let clip_rect = D2D_RECT_F {
+        left: body.left - 2.0,
+        top: body.top,
+        right: body.right + 2.0,
+        bottom: body.bottom,
+    };
+    rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    for (vis_idx, line) in lines.iter().take(max_rows).enumerate() {
+        let row_y = body.top + (vis_idx as f32) * MEMO_ROW_HEIGHT;
+        match line.kind {
+            MemoLineKind::Todo { checked } => {
+                let box_sz = 10.5;
+                let bx = body.left + 1.0;
+                let by = row_y + (MEMO_ROW_HEIGHT - box_sz) * 0.5;
+                let box_rect = Rect::from_xywh(bx, by, box_sz, box_sz);
+                let box_rr = d2d_rrect(box_rect, 2.5);
+                let is_chk_hov =
+                    same_card && item.hovered_memo_check_line == Some(line.line_idx);
+
+                if checked {
+                    solid.SetColor(&col(46, 155, 82, 240));
+                    rt.FillRoundedRectangle(&box_rr, solid);
+                    solid.SetColor(&col(255, 255, 255, 255));
+                    icons::draw_icon_check(
+                        rt,
+                        solid,
+                        round_cap,
+                        box_rect.center_x(),
+                        box_rect.center_y(),
+                        7.0,
+                        1.4,
+                    );
+                } else {
+                    if is_chk_hov {
+                        solid.SetColor(&col(p.accent.r, p.accent.g, p.accent.b, 30));
+                        rt.FillRoundedRectangle(&box_rr, solid);
+                    }
+                    solid.SetColor(&if is_chk_hov {
+                        col_rgba(p.accent)
+                    } else {
+                        col_rgba(p.subtext)
+                    });
+                    rt.DrawRoundedRectangle(&box_rr, solid, 1.1, None);
+                }
+
+                let text_x = bx + box_sz + 5.5;
+                let text_w = (body.right - text_x).max(20.0);
+                let text_rect = Rect::from_xywh(text_x, row_y, text_w, MEMO_ROW_HEIGHT);
+                solid.SetColor(&if checked {
+                    col_rgba(p.subtext)
+                } else {
+                    col_rgba(p.text)
+                });
+                let wtxt = to_wide(&line.text);
+                if let Ok(tl) = dwrite.CreateTextLayout(&wtxt, &formats.memo_body, text_w, MEMO_ROW_HEIGHT) {
+                    rt.DrawTextLayout(
+                        pt2(text_x, row_y),
+                        &tl,
+                        solid,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    if checked && !line.text.is_empty() {
+                        let mut m = Default::default();
+                        if tl.GetMetrics(&mut m).is_ok() {
+                            let strike_w = m.width.min(text_w);
+                            let mid_y = text_rect.center_y() + 0.5;
+                            rt.DrawLine(
+                                pt2(text_x, mid_y),
+                                pt2(text_x + strike_w, mid_y),
+                                solid,
+                                0.9,
+                                None,
+                            );
+                        }
+                    }
+                } else {
+                    rt.DrawText(
+                        &wtxt,
+                        &formats.memo_body,
+                        &d2d_rect(text_rect),
+                        solid,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        Default::default(),
+                    );
+                }
+            }
+            MemoLineKind::Plain => {
+                if !line.text.is_empty() {
+                    let is_title = vis_idx == 0;
+                    let fmt = if is_title {
+                        &formats.memo_title
+                    } else {
+                        &formats.memo_body
+                    };
+                    let text_rect = Rect::from_xywh(body.left, row_y, body.width(), MEMO_ROW_HEIGHT);
+                    solid.SetColor(&col_rgba(p.text));
+                    rt.DrawText(
+                        &to_wide(&line.text),
+                        fmt,
+                        &d2d_rect(text_rect),
+                        solid,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        Default::default(),
+                    );
+                }
+            }
+        }
+    }
+
+    rt.PopAxisAlignedClip();
+
+    if lines.len() > max_rows {
+        let more_txt = format!("+{}...", lines.len() - max_rows);
+        let more_rect = Rect::from_xywh(body.left, card_rect.bottom - 14.0, 48.0, 12.0);
+        solid.SetColor(&col_rgba(p.subtext));
+        rt.DrawText(
+            &to_wide(&more_txt),
+            &formats.btn_lead,
+            &d2d_rect(more_rect),
+            solid,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            Default::default(),
+        );
+    }
+}
+
 #[cfg(test)]
 pub fn copy_surface_pbgra(renderer: &Renderer) -> Option<(u32, u32, Vec<u8>)> {
     let surf = renderer.surface.as_ref()?;
@@ -1459,13 +1851,21 @@ mod tests {
         renderer.ensure_surface(1920, 360, 96.0).unwrap();
 
         let mut line = LineState::default();
+        let m0 = line.add_memo("今日待办\n☐ 发给客户确认\n☑ 更新版本号\n☐ 检查部署日志".to_string(), 0);
+        let m1 = line.add_memo("常用命令\ncargo test\nCtrl+Alt+N 新建".to_string(), 1);
+        for m in &mut line.memos {
+            m.swing = 0.0;
+        }
+        let _ = line.set_memo_pinned(&m1, true);
+        line.memos.iter_mut().find(|m| m.id == m0).unwrap().hovered = true;
+
         for i in 1..=14 {
             let txt = if i == 13 {
                 "https://github.com/xscanzm/ClipLine".to_string()
             } else if i == 14 {
                 "会议纪要：今天下午三点同步 ClipLine v2.0 原生版验收 🎉".to_string()
             } else {
-                format!("便签测试文本条目 #{i} - 支持中文、Emoji 🚀 与超长单行省略号测试效果")
+                format!("剪贴文本条目 #{i} - 支持中文、Emoji 🚀 与超长单行省略号测试效果")
             };
             line.hang_text(&txt);
         }

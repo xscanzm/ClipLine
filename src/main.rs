@@ -8,6 +8,8 @@ mod drag_drop;
 mod icons;
 mod imaging;
 mod layout;
+mod memo;
+mod memo_win;
 mod model;
 mod panel;
 mod renderer;

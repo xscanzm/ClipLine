@@ -14,10 +14,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
-    CS_DBLCLKS, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenuEx, CS_DBLCLKS, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WM_CREATE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
@@ -32,6 +33,8 @@ use crate::imaging;
 use crate::layout::{
     compute_card_layouts, get_scroll_bounds, hit_test, sync_card_anchors, HitPart, Pt, PANEL_HEIGHT,
 };
+use crate::memo::memo_color_name;
+use crate::memo_win;
 use crate::model::{now_unix_secs, rand_range_f32};
 use crate::shell_ops;
 use crate::sound;
@@ -255,7 +258,9 @@ pub fn stop_gust_timer(panel: &mut PanelState) {
 }
 
 pub fn sync_selection_hotkeys(core: &mut AppCore) {
-    let should_reg = core.panel.is_revealed && core.state.has_any_selection();
+    let should_reg = core.panel.is_revealed
+        && core.state.has_any_selection()
+        && !core.memo_wins.any_focused();
     if should_reg == core.panel.sel_hotkeys_registered {
         return;
     }
@@ -515,7 +520,8 @@ fn on_hover_tick(core: &mut AppCore) {
         let busy = core.panel.pinned
             || core.state.dragging_id.is_some()
             || in_peek
-            || core.panel.menu_open;
+            || core.panel.menu_open
+            || core.memo_wins.has_popup_open();
 
         if inside || busy {
             core.panel.away_since = None;
@@ -571,10 +577,15 @@ fn hit_test_in_panel(core: &AppCore, dip_pt: Pt) -> Option<crate::layout::HitRes
 fn clear_hover_states(core: &mut AppCore) -> bool {
     let mut changed = false;
     for c in core.state.visible_cards_mut() {
-        if c.hovered || c.hovered_row_idx.is_some() || c.hovered_del_row.is_some() {
+        if c.hovered
+            || c.hovered_row_idx.is_some()
+            || c.hovered_del_row.is_some()
+            || c.hovered_memo_check_line.is_some()
+        {
             c.hovered = false;
             c.hovered_row_idx = None;
             c.hovered_del_row = None;
+            c.hovered_memo_check_line = None;
             changed = true;
         }
     }
@@ -625,6 +636,16 @@ fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
                 if c.hovered_row_idx != hov_row || c.hovered_del_row != hov_del {
                     c.hovered_row_idx = hov_row;
                     c.hovered_del_row = hov_del;
+                    changed = true;
+                }
+            } else if c.is_memo() {
+                let hov_chk = if should_hover && hit_part == Some(HitPart::MemoCheckbox) {
+                    hit_row
+                } else {
+                    None
+                };
+                if c.hovered_memo_check_line != hov_chk {
+                    c.hovered_memo_check_line = hov_chk;
                     changed = true;
                 }
             }
@@ -694,6 +715,16 @@ fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
                         }
                     }
                 }
+                Some(c) if c.is_memo() => {
+                    if c.memo_content.trim().is_empty() {
+                        DragData::None
+                    } else {
+                        DragData::Text {
+                            snip_id: None,
+                            text: c.memo_content.clone(),
+                        }
+                    }
+                }
                 Some(c) => match &c.path {
                     Some(p) if p.exists() => DragData::File(p.clone()),
                     _ => DragData::None,
@@ -737,207 +768,376 @@ fn handle_mouse_move(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
     }
 }
 
+fn memo_card_popup_anchor(core: &AppCore, memo_id: &str) -> Option<POINT> {
+    let cards = core.state.visible_cards();
+    let layouts = compute_card_layouts(&cards, core.panel.width_dip, core.panel.scroll_x);
+    let idx = cards.iter().position(|c| c.id == memo_id)?;
+    let lay = layouts.get(idx)?;
+    let (wx, wy) = core.panel.window_pixel_pos();
+    let scale = core.panel.dpi_scale();
+    Some(POINT {
+        x: wx + (lay.card_rect.center_x() * scale).round() as i32,
+        y: wy + ((lay.card_rect.top + 8.0) * scale).round() as i32,
+    })
+}
+
+enum LeftDownDeferred {
+    OpenMemo { memo_id: String, anchor: Option<POINT> },
+    SyncMemo(String),
+    ToggleMemoPin { memo_id: String, pinned: bool, anchor: Option<POINT> },
+    ConfirmDeleteMemo { memo_id: String },
+}
+
 fn handle_left_down(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
-    let Ok(mut core) = core_cell.try_borrow_mut() else {
-        return;
-    };
-    let dip_pt = lparam_to_dip(lparam, core.panel.dpi_scale());
-    let is_ctrl = is_ctrl_down();
-    let is_shift = is_shift_down();
+    let deferred: Option<LeftDownDeferred> = {
+        let Ok(mut core) = core_cell.try_borrow_mut() else {
+            return;
+        };
+        let dip_pt = lparam_to_dip(lparam, core.panel.dpi_scale());
+        let is_ctrl = is_ctrl_down();
+        let is_shift = is_shift_down();
 
-    let Some(hit) = hit_test_in_panel(&core, dip_pt) else {
-        return;
-    };
+        let Some(hit) = hit_test_in_panel(&core, dip_pt) else {
+            return;
+        };
 
-    match hit.part {
-        HitPart::ShotCapsuleCopy => {
-            core.copy_selected_screenshots();
-            render_and_present(&mut core);
-            ensure_anim_running(&mut core.panel);
-            sync_selection_hotkeys(&mut core);
-            return;
-        }
-        HitPart::ShotCapsuleStitch => {
-            core.request_stitch_selected();
-            render_and_present(&mut core);
-            ensure_anim_running(&mut core.panel);
-            sync_selection_hotkeys(&mut core);
-            return;
-        }
-        HitPart::ShotCapsuleClose => {
-            core.state.clear_all_selections();
-            render_and_present(&mut core);
-            sync_selection_hotkeys(&mut core);
-            return;
-        }
-        HitPart::NoteCapsuleCopy => {
-            if let Some(cid) = hit.card_id {
-                core.copy_selected_snippets(&cid);
+        let mut out_deferred = None;
+        match hit.part {
+            HitPart::NewMemoBtn => {
+                let color_idx = (core.state.memos.len() % 4) as u8;
+                let memo_id = core.state.add_memo(String::new(), color_idx);
+                core.save_notes();
+                core.panel.target_scroll_x = 0.0;
+                core.panel.scroll_x = 0.0;
+                render_and_present(&mut core);
+                ensure_anim_running(&mut core.panel);
+                let anchor = memo_card_popup_anchor(&core, &memo_id);
+                out_deferred = Some(LeftDownDeferred::OpenMemo { memo_id, anchor });
+            }
+            HitPart::MemoCheckbox => {
+                if let (Some(cid), Some(line_idx)) = (hit.card_id, hit.row_idx) {
+                    if core.state.toggle_memo_checklist_line(&cid, line_idx).is_some() {
+                        sound::play_tink(core.config.data.sound_on);
+                        core.save_notes();
+                        render_and_present(&mut core);
+                        ensure_anim_running(&mut core.panel);
+                        out_deferred = Some(LeftDownDeferred::SyncMemo(cid));
+                    }
+                }
+            }
+            HitPart::MemoBtnPin => {
+                if let Some(cid) = hit.card_id {
+                    let curr = core
+                        .state
+                        .memos
+                        .iter()
+                        .find(|m| m.id == cid && !m.falling)
+                        .map(|m| m.memo_pinned)
+                        .unwrap_or(false);
+                    let next = !curr;
+                    if core.state.set_memo_pinned(&cid, next) {
+                        core.save_notes();
+                        if next {
+                            sound::play_tink(core.config.data.sound_on);
+                        } else {
+                            sound::play_pop(core.config.data.sound_on);
+                        }
+                        render_and_present(&mut core);
+                        ensure_anim_running(&mut core.panel);
+                        let anchor = memo_card_popup_anchor(&core, &cid);
+                        out_deferred = Some(LeftDownDeferred::ToggleMemoPin {
+                            memo_id: cid,
+                            pinned: next,
+                            anchor,
+                        });
+                    }
+                }
+            }
+            HitPart::MemoBtnCopy => {
+                if let Some(cid) = hit.card_id {
+                    core.copy_memo(&cid);
+                    render_and_present(&mut core);
+                    ensure_anim_running(&mut core.panel);
+                }
+            }
+            HitPart::ShotCapsuleCopy => {
+                core.copy_selected_screenshots();
                 render_and_present(&mut core);
                 ensure_anim_running(&mut core.panel);
                 sync_selection_hotkeys(&mut core);
             }
-            return;
-        }
-        HitPart::NoteCapsuleClose => {
-            if let Some(cid) = hit.card_id {
-                if let Some(c) = core.state.find_card_mut(&cid) {
-                    c.clear_snippet_selection();
-                }
-                render_and_present(&mut core);
-                sync_selection_hotkeys(&mut core);
-            }
-            return;
-        }
-        HitPart::NoteBtnSelect => {
-            if let Some(cid) = hit.card_id {
-                if let Some(c) = core.state.find_card_mut(&cid) {
-                    c.multi_select_mode = true;
-                }
-                render_and_present(&mut core);
-            }
-            return;
-        }
-        HitPart::NoteBtnAll => {
-            if let Some(cid) = hit.card_id {
-                if let Some(c) = core.state.find_card_mut(&cid) {
-                    c.select_all_snippets();
-                }
-                render_and_present(&mut core);
-                sync_selection_hotkeys(&mut core);
-            }
-            return;
-        }
-        HitPart::NoteBtnExit => {
-            if let Some(cid) = hit.card_id {
-                if let Some(c) = core.state.find_card_mut(&cid) {
-                    c.clear_snippet_selection();
-                }
-                render_and_present(&mut core);
-                sync_selection_hotkeys(&mut core);
-            }
-            return;
-        }
-        HitPart::Cross => {
-            if let Some(cid) = hit.card_id {
-                core.discard_card(&cid, false);
-                clamp_panel_scroll(&mut core);
+            HitPart::ShotCapsuleStitch => {
+                core.request_stitch_selected();
                 render_and_present(&mut core);
                 ensure_anim_running(&mut core.panel);
                 sync_selection_hotkeys(&mut core);
             }
-            return;
-        }
-        HitPart::ShotCheck => {
-            if let Some(cid) = hit.card_id {
-                if let Some(c) = core.state.find_card_mut(&cid) {
-                    c.selected = !c.selected;
-                }
+            HitPart::ShotCapsuleClose => {
+                core.state.clear_all_selections();
                 render_and_present(&mut core);
                 sync_selection_hotkeys(&mut core);
             }
-            return;
-        }
-        HitPart::Card => {}
-        _ => return,
-    }
-
-    let Some(cid) = hit.card_id else {
-        return;
-    };
-    let is_note = core.state.find_card(&cid).map(|c| c.is_note()).unwrap_or(false);
-
-    if is_note {
-        if let Some(row_idx) = hit.row_idx {
-            if hit.is_row_del {
-                let snip_id = core
-                    .state
-                    .find_card(&cid)
-                    .and_then(|c| c.snippets.get(row_idx))
-                    .map(|s| s.id.clone());
-                if let Some(sid) = snip_id {
-                    core.remove_snippet(&sid);
-                    clamp_panel_scroll(&mut core);
+            HitPart::NoteCapsuleCopy => {
+                if let Some(cid) = hit.card_id {
+                    core.copy_selected_snippets(&cid);
+                    render_and_present(&mut core);
+                    ensure_anim_running(&mut core.panel);
+                    sync_selection_hotkeys(&mut core);
+                }
+            }
+            HitPart::NoteCapsuleClose => {
+                if let Some(cid) = hit.card_id {
+                    if let Some(c) = core.state.find_card_mut(&cid) {
+                        c.clear_snippet_selection();
+                    }
                     render_and_present(&mut core);
                     sync_selection_hotkeys(&mut core);
                 }
-                return;
             }
-
-            if is_ctrl || core.state.find_card(&cid).map(|c| c.multi_select_mode).unwrap_or(false) {
-                if let Some(c) = core.state.find_card_mut(&cid) {
-                    if let Some(sid) = c.snippets.get(row_idx).map(|s| s.id.clone()) {
-                        c.toggle_select_snippet(&sid);
-                        c.last_selected_row_idx = Some(row_idx);
+            HitPart::NoteBtnSelect => {
+                if let Some(cid) = hit.card_id {
+                    if let Some(c) = core.state.find_card_mut(&cid) {
+                        c.multi_select_mode = true;
+                    }
+                    render_and_present(&mut core);
+                }
+            }
+            HitPart::NoteBtnAll => {
+                if let Some(cid) = hit.card_id {
+                    if let Some(c) = core.state.find_card_mut(&cid) {
+                        c.select_all_snippets();
+                    }
+                    render_and_present(&mut core);
+                    sync_selection_hotkeys(&mut core);
+                }
+            }
+            HitPart::NoteBtnExit => {
+                if let Some(cid) = hit.card_id {
+                    if let Some(c) = core.state.find_card_mut(&cid) {
+                        c.clear_snippet_selection();
+                    }
+                    render_and_present(&mut core);
+                    sync_selection_hotkeys(&mut core);
+                }
+            }
+            HitPart::Cross => {
+                if let Some(cid) = hit.card_id {
+                    let memo_empty = core
+                        .state
+                        .find_card(&cid)
+                        .filter(|c| c.is_memo())
+                        .map(|c| c.memo_content.trim().is_empty());
+                    if let Some(is_empty) = memo_empty {
+                        if is_empty {
+                            core.discard_card(&cid, false);
+                            clamp_panel_scroll(&mut core);
+                            render_and_present(&mut core);
+                            ensure_anim_running(&mut core.panel);
+                        } else {
+                            out_deferred = Some(LeftDownDeferred::ConfirmDeleteMemo { memo_id: cid });
+                        }
+                    } else {
+                        core.discard_card(&cid, false);
+                        clamp_panel_scroll(&mut core);
+                        render_and_present(&mut core);
+                        ensure_anim_running(&mut core.panel);
+                        sync_selection_hotkeys(&mut core);
                     }
                 }
-                render_and_present(&mut core);
-                sync_selection_hotkeys(&mut core);
-                return;
             }
-
-            if is_shift {
-                if let Some(c) = core.state.find_card_mut(&cid) {
-                    if let Some(prev) = c.last_selected_row_idx {
-                        c.select_range_snippets(prev, row_idx);
-                    } else if let Some(sid) = c.snippets.get(row_idx).map(|s| s.id.clone()) {
-                        c.toggle_select_snippet(&sid);
+            HitPart::ShotCheck => {
+                if let Some(cid) = hit.card_id {
+                    if let Some(c) = core.state.find_card_mut(&cid) {
+                        c.selected = !c.selected;
                     }
-                    c.last_selected_row_idx = Some(row_idx);
+                    render_and_present(&mut core);
+                    sync_selection_hotkeys(&mut core);
                 }
-                render_and_present(&mut core);
-                sync_selection_hotkeys(&mut core);
-                return;
             }
+            HitPart::Card => {
+                let Some(cid) = hit.card_id else {
+                    return;
+                };
+                let card_kind = core
+                    .state
+                    .find_card(&cid)
+                    .map(|c| (c.is_memo(), c.is_note()));
 
-            core.panel.press_down_pos = Some(dip_pt);
-            core.panel.press_item_id = Some(cid.clone());
-            core.panel.press_row_idx = Some(row_idx);
-            core.panel.did_long_press = false;
-            if let Some(c) = core.state.find_card_mut(&cid) {
-                c.pressed = true;
-                c.press_start_time = now_unix_secs();
+                match card_kind {
+                    Some((true, _)) => {
+                        core.panel.press_down_pos = Some(dip_pt);
+                        core.panel.press_item_id = Some(cid.clone());
+                        core.panel.press_row_idx = None;
+                        core.panel.did_long_press = false;
+                        if let Some(c) = core.state.find_card_mut(&cid) {
+                            c.pressed = true;
+                            c.press_start_time = now_unix_secs();
+                        }
+                        ensure_anim_running(&mut core.panel);
+                    }
+                    Some((_, true)) => {
+                        if let Some(row_idx) = hit.row_idx {
+                            if hit.is_row_del {
+                                let snip_id = core
+                                    .state
+                                    .find_card(&cid)
+                                    .and_then(|c| c.snippets.get(row_idx))
+                                    .map(|s| s.id.clone());
+                                if let Some(sid) = snip_id {
+                                    core.remove_snippet(&sid);
+                                    clamp_panel_scroll(&mut core);
+                                    render_and_present(&mut core);
+                                    sync_selection_hotkeys(&mut core);
+                                }
+                                return;
+                            }
+
+                            if is_ctrl || core.state.find_card(&cid).map(|c| c.multi_select_mode).unwrap_or(false) {
+                                if let Some(c) = core.state.find_card_mut(&cid) {
+                                    if let Some(sid) = c.snippets.get(row_idx).map(|s| s.id.clone()) {
+                                        c.toggle_select_snippet(&sid);
+                                        c.last_selected_row_idx = Some(row_idx);
+                                    }
+                                }
+                                render_and_present(&mut core);
+                                sync_selection_hotkeys(&mut core);
+                                return;
+                            }
+
+                            if is_shift {
+                                if let Some(c) = core.state.find_card_mut(&cid) {
+                                    if let Some(prev) = c.last_selected_row_idx {
+                                        c.select_range_snippets(prev, row_idx);
+                                    } else if let Some(sid) = c.snippets.get(row_idx).map(|s| s.id.clone()) {
+                                        c.toggle_select_snippet(&sid);
+                                    }
+                                    c.last_selected_row_idx = Some(row_idx);
+                                }
+                                render_and_present(&mut core);
+                                sync_selection_hotkeys(&mut core);
+                                return;
+                            }
+
+                            core.panel.press_down_pos = Some(dip_pt);
+                            core.panel.press_item_id = Some(cid.clone());
+                            core.panel.press_row_idx = Some(row_idx);
+                            core.panel.did_long_press = false;
+                            if let Some(c) = core.state.find_card_mut(&cid) {
+                                c.pressed = true;
+                                c.press_start_time = now_unix_secs();
+                            }
+                            ensure_anim_running(&mut core.panel);
+                        }
+                    }
+                    Some((false, false)) => {
+                        if is_ctrl {
+                            if let Some(c) = core.state.find_card_mut(&cid) {
+                                c.selected = !c.selected;
+                            }
+                            render_and_present(&mut core);
+                            sync_selection_hotkeys(&mut core);
+                            return;
+                        }
+                        if is_shift {
+                            let shots = &mut core.state.screenshots;
+                            if let Some(curr_idx) = shots.iter().position(|s| s.id == cid) {
+                                let start_i = shots.iter().rposition(|s| s.selected).unwrap_or(0);
+                                let low = start_i.min(curr_idx);
+                                let high = start_i.max(curr_idx);
+                                for s in shots.iter_mut().take(high + 1).skip(low) {
+                                    if !s.falling {
+                                        s.selected = true;
+                                    }
+                                }
+                            }
+                            render_and_present(&mut core);
+                            sync_selection_hotkeys(&mut core);
+                            return;
+                        }
+
+                        core.panel.press_down_pos = Some(dip_pt);
+                        core.panel.press_item_id = Some(cid.clone());
+                        core.panel.press_row_idx = None;
+                        core.panel.did_long_press = false;
+                        if let Some(c) = core.state.find_card_mut(&cid) {
+                            c.pressed = true;
+                            c.press_start_time = now_unix_secs();
+                        }
+                        unsafe {
+                            SetTimer(hwnd, ID_TIMER_LONG_PRESS, 450, None);
+                        }
+                        ensure_anim_running(&mut core.panel);
+                    }
+                    None => {}
+                }
             }
+            _ => {}
+        }
+        out_deferred
+    };
+
+    if let Some(act) = deferred {
+        match act {
+            LeftDownDeferred::OpenMemo { memo_id, anchor } => {
+                memo_win::open_or_focus_memo_window(core_cell, &memo_id, anchor);
+            }
+            LeftDownDeferred::SyncMemo(memo_id) => {
+                memo_win::sync_open_memo_window(core_cell, &memo_id);
+            }
+            LeftDownDeferred::ToggleMemoPin {
+                memo_id,
+                pinned,
+                anchor,
+            } => {
+                if pinned {
+                    memo_win::open_or_focus_memo_window(core_cell, &memo_id, anchor);
+                } else {
+                    memo_win::close_memo_window(core_cell, &memo_id);
+                }
+            }
+            LeftDownDeferred::ConfirmDeleteMemo { memo_id } => {
+                confirm_and_delete_memo(core_cell, &memo_id);
+            }
+        }
+    }
+}
+
+fn confirm_and_delete_memo(core_cell: &RefCell<AppCore>, memo_id: &str) {
+    let is_zh = core_cell
+        .try_borrow()
+        .map(|c| c.config.is_zh())
+        .unwrap_or(true);
+    let title = if is_zh { "删除便签" } else { "Delete Sticky Note" };
+    let body = if is_zh {
+        "确定要删除这条便签吗？删除后将无法恢复。"
+    } else {
+        "Delete this sticky note? This cannot be undone."
+    };
+    let tw: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let bw: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+
+    if let Ok(mut core) = core_cell.try_borrow_mut() {
+        core.panel.menu_open = true;
+    }
+    let ans = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(bw.as_ptr()),
+            PCWSTR(tw.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        )
+    };
+    if let Ok(mut core) = core_cell.try_borrow_mut() {
+        core.panel.menu_open = false;
+    }
+    if ans == IDYES {
+        memo_win::close_memo_window(core_cell, memo_id);
+        if let Ok(mut core) = core_cell.try_borrow_mut() {
+            core.discard_card(memo_id, false);
+            clamp_panel_scroll(&mut core);
+            render_and_present(&mut core);
             ensure_anim_running(&mut core.panel);
         }
-    } else {
-        if is_ctrl {
-            if let Some(c) = core.state.find_card_mut(&cid) {
-                c.selected = !c.selected;
-            }
-            render_and_present(&mut core);
-            sync_selection_hotkeys(&mut core);
-            return;
-        }
-        if is_shift {
-            let shots = &mut core.state.screenshots;
-            if let Some(curr_idx) = shots.iter().position(|s| s.id == cid) {
-                let start_i = shots.iter().rposition(|s| s.selected).unwrap_or(0);
-                let low = start_i.min(curr_idx);
-                let high = start_i.max(curr_idx);
-                for s in shots.iter_mut().take(high + 1).skip(low) {
-                    if !s.falling {
-                        s.selected = true;
-                    }
-                }
-            }
-            render_and_present(&mut core);
-            sync_selection_hotkeys(&mut core);
-            return;
-        }
-
-        core.panel.press_down_pos = Some(dip_pt);
-        core.panel.press_item_id = Some(cid.clone());
-        core.panel.press_row_idx = None;
-        core.panel.did_long_press = false;
-        if let Some(c) = core.state.find_card_mut(&cid) {
-            c.pressed = true;
-            c.press_start_time = now_unix_secs();
-        }
-        unsafe {
-            SetTimer(hwnd, ID_TIMER_LONG_PRESS, 450, None);
-        }
-        ensure_anim_running(&mut core.panel);
     }
 }
 
@@ -972,41 +1172,56 @@ fn handle_left_up(core_cell: &RefCell<AppCore>, hwnd: HWND) {
     unsafe {
         let _ = KillTimer(hwnd, ID_TIMER_LONG_PRESS);
     }
-    let Ok(mut core) = core_cell.try_borrow_mut() else {
-        return;
-    };
+    let open_memo = {
+        let Ok(mut core) = core_cell.try_borrow_mut() else {
+            return;
+        };
+        let mut to_open: Option<(String, Option<POINT>)> = None;
 
-    if let Some(pid) = core.panel.press_item_id.take() {
-        let row_idx = core.panel.press_row_idx.take();
-        let down_pos = core.panel.press_down_pos.take();
-        let did_lp = core.panel.did_long_press;
+        if let Some(pid) = core.panel.press_item_id.take() {
+            let row_idx = core.panel.press_row_idx.take();
+            let down_pos = core.panel.press_down_pos.take();
+            let did_lp = core.panel.did_long_press;
 
-        if let Some(c) = core.state.find_card_mut(&pid) {
-            c.pressed = false;
-        }
-        if !did_lp && down_pos.is_some() {
-            let is_note = core.state.find_card(&pid).map(|c| c.is_note()).unwrap_or(false);
-            if is_note {
-                if let Some(ri) = row_idx {
-                    let snip_id = core
-                        .state
-                        .find_card(&pid)
-                        .and_then(|c| c.snippets.get(ri))
-                        .map(|s| s.id.clone());
-                    if let Some(sid) = snip_id {
-                        core.copy_snippet(&sid, &pid, ri);
-                    }
-                }
-            } else {
-                core.copy_screenshot(&pid);
+            if let Some(c) = core.state.find_card_mut(&pid) {
+                c.pressed = false;
             }
-            render_and_present(&mut core);
-            ensure_anim_running(&mut core.panel);
+            if !did_lp && down_pos.is_some() {
+                let card_kind = core.state.find_card(&pid).map(|c| (c.is_memo(), c.is_note()));
+                match card_kind {
+                    Some((true, _)) => {
+                        let anchor = memo_card_popup_anchor(&core, &pid);
+                        to_open = Some((pid, anchor));
+                    }
+                    Some((_, true)) => {
+                        if let Some(ri) = row_idx {
+                            let snip_id = core
+                                .state
+                                .find_card(&pid)
+                                .and_then(|c| c.snippets.get(ri))
+                                .map(|s| s.id.clone());
+                            if let Some(sid) = snip_id {
+                                core.copy_snippet(&sid, &pid, ri);
+                            }
+                        }
+                    }
+                    Some((false, false)) => {
+                        core.copy_screenshot(&pid);
+                    }
+                    None => {}
+                }
+                render_and_present(&mut core);
+                ensure_anim_running(&mut core.panel);
+            }
         }
+        core.panel.press_down_pos = None;
+        core.panel.press_row_idx = None;
+        core.panel.did_long_press = false;
+        to_open
+    };
+    if let Some((mid, anchor)) = open_memo {
+        memo_win::open_or_focus_memo_window(core_cell, &mid, anchor);
     }
-    core.panel.press_down_pos = None;
-    core.panel.press_row_idx = None;
-    core.panel.did_long_press = false;
 }
 
 fn handle_left_dblclick(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
@@ -1032,7 +1247,9 @@ fn handle_left_dblclick(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM
             return;
         };
         core.state.find_card(&cid).and_then(|card| {
-            if card.is_note() {
+            if card.is_memo() {
+                None
+            } else if card.is_note() {
                 hit.row_idx
                     .and_then(|ri| card.snippets.get(ri))
                     .filter(|snip| snip.is_url)
@@ -1117,6 +1334,12 @@ fn handle_wheel(core_cell: &RefCell<AppCore>, hwnd: HWND, wparam: WPARAM, lparam
 fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
     #[derive(Clone)]
     enum MenuCtx {
+        Memo {
+            card_id: String,
+            pinned: bool,
+            color_idx: u8,
+            is_empty: bool,
+        },
         Note {
             card_id: String,
             snip_id: Option<String>,
@@ -1147,7 +1370,14 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
         let Some(card) = core.state.find_card(&cid) else {
             return;
         };
-        let ctx = if card.is_note() {
+        let ctx = if card.is_memo() {
+            MenuCtx::Memo {
+                card_id: cid,
+                pinned: card.memo_pinned,
+                color_idx: card.memo_color_idx,
+                is_empty: card.memo_content.trim().is_empty(),
+            }
+        } else if card.is_note() {
             let (snip_id, snip_url, row_idx) = if let Some(ri) = hit.row_idx {
                 if let Some(snip) = card.snippets.get(ri) {
                     (
@@ -1188,6 +1418,7 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
     const CMD_DEL_ROW: usize = 103;
     const CMD_CLEAR_PAGE: usize = 104;
     const CMD_CLEAR_ALL_NOTES: usize = 105;
+    const CMD_PIN_TO_MEMO: usize = 106;
 
     const CMD_SHOT_COPY: usize = 201;
     const CMD_SHOT_OPEN: usize = 202;
@@ -1197,6 +1428,12 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
     const CMD_SHOT_DISCARD: usize = 206;
     const CMD_SHOT_TRASH: usize = 207;
 
+    const CMD_MEMO_EDIT: usize = 301;
+    const CMD_MEMO_PIN: usize = 302;
+    const CMD_MEMO_COPY: usize = 303;
+    const CMD_MEMO_COLOR_BASE: usize = 310; // 310..314
+    const CMD_MEMO_DELETE: usize = 320;
+
     let cmd = unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
             if let Ok(mut core) = core_cell.try_borrow_mut() {
@@ -1204,12 +1441,46 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
             }
             return;
         };
+        let add_item_flags =
+            |flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS, id: usize, text: &str| {
+                let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = AppendMenuW(hmenu, flags, id, PCWSTR(w.as_ptr()));
+            };
         let add_item = |id: usize, text: &str| {
-            let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = AppendMenuW(hmenu, MF_STRING, id, PCWSTR(w.as_ptr()));
+            add_item_flags(MF_STRING, id, text);
         };
 
         match &ctx {
+            MenuCtx::Memo { pinned, color_idx, .. } => {
+                add_item(CMD_MEMO_EDIT, if is_zh { "编辑便签" } else { "Edit note" });
+                add_item(
+                    CMD_MEMO_PIN,
+                    if *pinned {
+                        if is_zh { "从桌面收回" } else { "Unpin from desktop" }
+                    } else if is_zh {
+                        "贴到桌面"
+                    } else {
+                        "Pin to desktop"
+                    },
+                );
+                add_item(CMD_MEMO_COPY, if is_zh { "复制全文" } else { "Copy all" });
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                for c_idx in 0..4u8 {
+                    let flags = MF_STRING
+                        | if *color_idx % 4 == c_idx {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        };
+                    add_item_flags(
+                        flags,
+                        CMD_MEMO_COLOR_BASE + c_idx as usize,
+                        memo_color_name(c_idx, is_zh),
+                    );
+                }
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                add_item(CMD_MEMO_DELETE, if is_zh { "删除便签" } else { "Delete note" });
+            }
             MenuCtx::Note { card_id, snip_id, snip_url, .. } => {
                 if snip_id.is_some() {
                     let preview = core_cell
@@ -1238,11 +1509,12 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
                     if snip_url.is_some() {
                         add_item(CMD_OPEN_URL, if is_zh { "在浏览器中打开链接" } else { "Open link" });
                     }
+                    add_item(CMD_PIN_TO_MEMO, if is_zh { "固定为便签" } else { "Pin as sticky note" });
                     add_item(CMD_DEL_ROW, if is_zh { "删除此条" } else { "Delete snippet" });
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                 }
-                add_item(CMD_CLEAR_PAGE, if is_zh { "清空此页便签" } else { "Clear this note card" });
-                add_item(CMD_CLEAR_ALL_NOTES, if is_zh { "清空所有便签" } else { "Clear all note cards" });
+                add_item(CMD_CLEAR_PAGE, if is_zh { "清空此页剪贴文本" } else { "Clear this clipboard card" });
+                add_item(CMD_CLEAR_ALL_NOTES, if is_zh { "清空所有剪贴文本" } else { "Clear all clipboard text" });
             }
             MenuCtx::Shot { in_inbox, .. } => {
                 add_item(CMD_SHOT_COPY, if is_zh { "复制" } else { "Copy" });
@@ -1276,13 +1548,70 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
         chosen.0 as usize
     };
 
-    let deferred = {
+    enum MenuPostMemoAction {
+        None,
+        Open { memo_id: String, anchor: Option<POINT> },
+        TogglePin { memo_id: String, pinned: bool, anchor: Option<POINT> },
+        Sync(String),
+        ConfirmDelete(String),
+    }
+
+    let (deferred, memo_post) = {
         let Ok(mut core) = core_cell.try_borrow_mut() else {
             return;
         };
         core.panel.menu_open = false;
         let mut deferred: Option<DeferredShellAction> = None;
+        let mut memo_post = MenuPostMemoAction::None;
         match (ctx, cmd) {
+            (MenuCtx::Memo { card_id, .. }, CMD_MEMO_EDIT) => {
+                let anchor = memo_card_popup_anchor(&core, &card_id);
+                memo_post = MenuPostMemoAction::Open { memo_id: card_id, anchor };
+            }
+            (MenuCtx::Memo { card_id, pinned, .. }, CMD_MEMO_PIN) => {
+                let next = !pinned;
+                if core.state.set_memo_pinned(&card_id, next) {
+                    core.save_notes();
+                    if next {
+                        sound::play_tink(core.config.data.sound_on);
+                    } else {
+                        sound::play_pop(core.config.data.sound_on);
+                    }
+                    render_and_present(&mut core);
+                    ensure_anim_running(&mut core.panel);
+                    let anchor = memo_card_popup_anchor(&core, &card_id);
+                    memo_post = MenuPostMemoAction::TogglePin {
+                        memo_id: card_id,
+                        pinned: next,
+                        anchor,
+                    };
+                }
+            }
+            (MenuCtx::Memo { card_id, .. }, CMD_MEMO_COPY) => {
+                core.copy_memo(&card_id);
+                render_and_present(&mut core);
+                ensure_anim_running(&mut core.panel);
+            }
+            (MenuCtx::Memo { card_id, .. }, c)
+                if (CMD_MEMO_COLOR_BASE..CMD_MEMO_COLOR_BASE + 4).contains(&c) =>
+            {
+                let color_idx = (c - CMD_MEMO_COLOR_BASE) as u8;
+                if core.state.set_memo_color(&card_id, color_idx) {
+                    core.save_notes();
+                    render_and_present(&mut core);
+                    memo_post = MenuPostMemoAction::Sync(card_id);
+                }
+            }
+            (MenuCtx::Memo { card_id, is_empty, .. }, CMD_MEMO_DELETE) => {
+                if is_empty {
+                    core.discard_card(&card_id, false);
+                    clamp_panel_scroll(&mut core);
+                    render_and_present(&mut core);
+                    ensure_anim_running(&mut core.panel);
+                } else {
+                    memo_post = MenuPostMemoAction::ConfirmDelete(card_id);
+                }
+            }
             (MenuCtx::Note { card_id, snip_id: Some(sid), row_idx: Some(ri), .. }, CMD_COPY_ROW) => {
                 core.copy_snippet(&sid, &card_id, ri);
                 render_and_present(&mut core);
@@ -1290,6 +1619,24 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
             }
             (MenuCtx::Note { snip_url: Some(url), .. }, CMD_OPEN_URL) => {
                 deferred = Some(DeferredShellAction::OpenUrl(url));
+            }
+            (MenuCtx::Note { snip_id: Some(sid), .. }, CMD_PIN_TO_MEMO) => {
+                if let Some(txt) = core
+                    .state
+                    .text_snippets
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| s.text.clone())
+                {
+                    let color_idx = (core.state.memos.len() % 4) as u8;
+                    core.state.add_memo(txt, color_idx);
+                    core.save_notes();
+                    sound::play_tink(core.config.data.sound_on);
+                    core.panel.target_scroll_x = 0.0;
+                    core.panel.scroll_x = 0.0;
+                    render_and_present(&mut core);
+                    ensure_anim_running(&mut core.panel);
+                }
             }
             (MenuCtx::Note { snip_id: Some(sid), .. }, CMD_DEL_ROW) => {
                 core.remove_snippet(&sid);
@@ -1357,8 +1704,27 @@ fn show_card_context_menu(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPAR
             }
             _ => {}
         }
-        deferred
+        (deferred, memo_post)
     };
+    match memo_post {
+        MenuPostMemoAction::None => {}
+        MenuPostMemoAction::Open { memo_id, anchor } => {
+            memo_win::open_or_focus_memo_window(core_cell, &memo_id, anchor);
+        }
+        MenuPostMemoAction::TogglePin { memo_id, pinned, anchor } => {
+            if pinned {
+                memo_win::open_or_focus_memo_window(core_cell, &memo_id, anchor);
+            } else {
+                memo_win::close_memo_window(core_cell, &memo_id);
+            }
+        }
+        MenuPostMemoAction::Sync(memo_id) => {
+            memo_win::sync_open_memo_window(core_cell, &memo_id);
+        }
+        MenuPostMemoAction::ConfirmDelete(memo_id) => {
+            confirm_and_delete_memo(core_cell, &memo_id);
+        }
+    }
     if let Some(a) = deferred {
         a.run();
     }

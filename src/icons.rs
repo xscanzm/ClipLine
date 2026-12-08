@@ -187,3 +187,110 @@ pub unsafe fn draw_icon_close(
         Some(stroke),
     );
 }
+
+/// Crisp '+' icon centered at (cx, cy).
+pub unsafe fn draw_icon_plus(
+    rt: &ID2D1DCRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke_w: f32,
+) {
+    rt.DrawLine(
+        pt2(cx - radius, cy),
+        pt2(cx + radius, cy),
+        brush,
+        stroke_w,
+        Some(stroke),
+    );
+    rt.DrawLine(
+        pt2(cx, cy - radius),
+        pt2(cx, cy + radius),
+        brush,
+        stroke_w,
+        Some(stroke),
+    );
+}
+
+/// Small lined sticky-note icon centered at (cx, cy).
+pub unsafe fn draw_icon_note(
+    rt: &ID2D1DCRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
+    cx: f32,
+    cy: f32,
+    size: f32,
+) {
+    let half = size * 0.44;
+    let sw = (size * 0.12).max(1.0);
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: cx - half,
+            top: cy - half,
+            right: cx + half,
+            bottom: cy + half,
+        },
+        radiusX: 0.16 * size,
+        radiusY: 0.16 * size,
+    };
+    rt.DrawRoundedRectangle(&rr, brush, sw, Some(stroke));
+    rt.DrawLine(
+        pt2(cx - 0.24 * size, cy - 0.12 * size),
+        pt2(cx + 0.24 * size, cy - 0.12 * size),
+        brush,
+        sw * 0.9,
+        Some(stroke),
+    );
+    rt.DrawLine(
+        pt2(cx - 0.24 * size, cy + 0.14 * size),
+        pt2(cx + 0.12 * size, cy + 0.14 * size),
+        brush,
+        sw * 0.9,
+        Some(stroke),
+    );
+}
+
+/// Crisp pushpin icon centered at (cx, cy).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_icon_pin(
+    d2d: &ID2D1Factory,
+    rt: &ID2D1DCRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    stroke: &ID2D1StrokeStyle,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    filled: bool,
+) {
+    let sw = (size * 0.115).max(1.1);
+    if let Ok(path) = d2d.CreatePathGeometry() {
+        if let Ok(sink) = path.Open() {
+            let head_w = 0.28 * size;
+            let bar_w = 0.42 * size;
+            let top_y = cy - 0.38 * size;
+            let mid_y = cy - 0.04 * size;
+            let base_y = cy + 0.12 * size;
+            sink.BeginFigure(pt2(cx - head_w, top_y), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLine(pt2(cx + head_w, top_y));
+            sink.AddLine(pt2(cx + head_w * 0.85, mid_y));
+            sink.AddLine(pt2(cx + bar_w, base_y));
+            sink.AddLine(pt2(cx - bar_w, base_y));
+            sink.AddLine(pt2(cx - head_w * 0.85, mid_y));
+            sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+        }
+        if filled {
+            rt.FillGeometry(&path, brush, None);
+        }
+        rt.DrawGeometry(&path, brush, sw, Some(stroke));
+    }
+    rt.DrawLine(
+        pt2(cx, cy + 0.12 * size),
+        pt2(cx, cy + 0.44 * size),
+        brush,
+        sw,
+        Some(stroke),
+    );
+}

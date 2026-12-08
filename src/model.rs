@@ -6,6 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const PHOTO_CARD_WIDTH: f32 = 150.0;
 pub const NOTE_CARD_WIDTH: f32 = 180.0;
 pub const NOTE_CARD_HEIGHT: f32 = 144.0;
+pub const MEMO_CARD_WIDTH: f32 = 176.0;
+pub const MEMO_ROW_HEIGHT: f32 = 20.0;
 pub const ROW_HEIGHT: f32 = 22.0;
 pub const HEADER_HEIGHT: f32 = 24.0;
 
@@ -195,6 +197,7 @@ impl TextSnippet {
 pub enum CardKind {
     Screenshot,
     Note,
+    Memo,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +239,15 @@ pub struct CardItem {
     pub hovered_del_row: Option<usize>,
     pub copied_row_idx: Option<usize>,
     pub copied_row_time: f64,
+
+    // Memo card state
+    pub memo_content: String,
+    pub memo_color_idx: u8,
+    pub memo_pinned: bool,
+    pub memo_topmost: bool,
+    pub memo_desktop_rect: Option<crate::memo::DesktopRect>,
+    pub memo_updated_time: f64,
+    pub hovered_memo_check_line: Option<usize>,
 
     // Multi-select
     pub selected: bool,
@@ -282,6 +294,13 @@ impl CardItem {
             hovered_del_row: None,
             copied_row_idx: None,
             copied_row_time: 0.0,
+            memo_content: String::new(),
+            memo_color_idx: 0,
+            memo_pinned: false,
+            memo_topmost: true,
+            memo_desktop_rect: None,
+            memo_updated_time: now,
+            hovered_memo_check_line: None,
             selected: false,
             selected_snippet_ids: HashSet::new(),
             multi_select_mode: false,
@@ -325,6 +344,13 @@ impl CardItem {
             hovered_del_row: None,
             copied_row_idx: None,
             copied_row_time: 0.0,
+            memo_content: String::new(),
+            memo_color_idx: 0,
+            memo_pinned: false,
+            memo_topmost: true,
+            memo_desktop_rect: None,
+            memo_updated_time: now,
+            hovered_memo_check_line: None,
             selected: false,
             selected_snippet_ids: HashSet::new(),
             multi_select_mode: false,
@@ -343,6 +369,82 @@ impl CardItem {
         self
     }
 
+    pub fn from_memo_record(rec: &crate::memo::MemoRecord) -> Self {
+        let card_h = crate::memo::card_height_for_memo(&rec.content);
+        Self {
+            id: rec.id.clone(),
+            kind: CardKind::Memo,
+            path: None,
+            created_time: rec.created_time,
+            last_used_time: rec.updated_time,
+            tilt: rand_range_f32(-1.8, 1.8),
+            swing: 8.0,
+            swing_velocity: 0.0,
+            falling: false,
+            fall_progress: 0.0,
+            fall_duration: 0.55,
+            dragging: false,
+            hovered: false,
+            pressed: false,
+            press_start_time: 0.0,
+            press_scale: 1.0,
+            anchor_x: None,
+            copied_time: 0.0,
+            card_index: 0,
+            snippets: Vec::new(),
+            scroll_y: 0.0,
+            target_scroll_y: 0.0,
+            hovered_row_idx: None,
+            hovered_del_row: None,
+            copied_row_idx: None,
+            copied_row_time: 0.0,
+            memo_content: rec.content.clone(),
+            memo_color_idx: rec.color_idx % 4,
+            memo_pinned: rec.pinned_desktop,
+            memo_topmost: rec.desktop_topmost,
+            memo_desktop_rect: rec.desktop_rect,
+            memo_updated_time: rec.updated_time,
+            hovered_memo_check_line: None,
+            selected: false,
+            selected_snippet_ids: HashSet::new(),
+            multi_select_mode: false,
+            last_selected_row_idx: None,
+            card_w: MEMO_CARD_WIDTH,
+            card_h,
+            photo_w: 0.0,
+            photo_h: 0.0,
+            thumb: None,
+            thumb_gen: 0,
+        }
+    }
+
+    pub fn new_memo(content: String, color_idx: u8) -> Self {
+        let rec = crate::memo::MemoRecord::new(content, color_idx);
+        let mut c = Self::from_memo_record(&rec);
+        c.swing = 14.0;
+        c
+    }
+
+    pub fn to_memo_record(&self) -> crate::memo::MemoRecord {
+        crate::memo::MemoRecord {
+            id: self.id.clone(),
+            content: self.memo_content.clone(),
+            color_idx: self.memo_color_idx % 4,
+            created_time: self.created_time,
+            updated_time: self.memo_updated_time,
+            pinned_desktop: self.memo_pinned,
+            desktop_topmost: self.memo_topmost,
+            desktop_rect: self.memo_desktop_rect,
+        }
+    }
+
+    pub fn update_memo_content(&mut self, content: String) {
+        self.memo_content = content;
+        self.memo_updated_time = now_unix_secs();
+        self.last_used_time = self.memo_updated_time;
+        self.card_h = crate::memo::card_height_for_memo(&self.memo_content);
+    }
+
     pub fn set_thumbnail(&mut self, thumb: ThumbBitmap, photo_w: f32, photo_h: f32) {
         self.photo_w = photo_w;
         self.photo_h = photo_h;
@@ -355,6 +457,14 @@ impl CardItem {
 
     pub fn is_note(&self) -> bool {
         self.kind == CardKind::Note
+    }
+
+    pub fn is_memo(&self) -> bool {
+        self.kind == CardKind::Memo
+    }
+
+    pub fn is_screenshot(&self) -> bool {
+        self.kind == CardKind::Screenshot
     }
 
     pub fn palette(&self) -> &'static NotePalette {
