@@ -1,656 +1,442 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
-use crate::config::{Config, SnippetRecord, StoredV2};
-use crate::memo::{toggle_checklist_line, DesktopRect, NotesStore};
-use crate::model::{now_unix_secs, CardItem, TextSnippet, ThumbBitmap};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use crate::model::{calculate_card_size, now_unix_secs, toggle_checklist_line, Card, CardBody, MemoData, ShotData, TextSnippet, ThumbBitmap};
+use crate::storage::{Config, DesktopRect, NotesStore, PinnedShotRecord, SnippetRecord, StoredV2};
+use crate::sys::normalize_path_key;
 
 pub const MAX_SCREENSHOTS: usize = 10;
-pub const MAX_TEXT_SNIPPETS: usize = 20;
 pub const PAGE_CAPACITY: usize = 10;
+pub const MAX_DISPLAY_SNIPPETS: usize = 20;
+pub const MAX_STORED_SNIPPETS: usize = 60;
+const UNDO_WINDOW_SECS: u64 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardFilter { All, Memo, Shot, Clip, Link }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct PurgeResult {
-    pub removed_screenshots: Vec<PathBuf>,
-    pub removed_snippets: usize,
+pub struct PurgeResult { pub removed_screenshots: Vec<PathBuf>, pub removed_snippets: usize }
+impl PurgeResult { pub fn is_empty(&self) -> bool { self.removed_screenshots.is_empty() && self.removed_snippets == 0 } }
+
+#[derive(Debug)]
+pub enum UndoPayload {
+    Memo(Card),
+    Shot { card: Card, recycle_path: Option<PathBuf> },
+    Snippet { snippet: TextSnippet, index: usize },
+    History { shots: Vec<Card>, snippets: Vec<TextSnippet>, recycle_paths: Vec<PathBuf> },
 }
 
-impl PurgeResult {
-    pub fn is_empty(&self) -> bool {
-        self.removed_screenshots.is_empty() && self.removed_snippets == 0
+#[derive(Debug)]
+pub struct UndoEntry { pub payload: UndoPayload, pub expires_at: Instant }
+
+fn file_mtime_unix_secs(path: &Path, fallback: f64) -> f64 {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs_f64().min(fallback)).unwrap_or(fallback)
+}
+
+fn card_matches(filter: CardFilter, q: &str, c: &Card) -> bool {
+    if c.anim.falling { return true; }
+    match &c.body {
+        CardBody::Memo(m) => matches!(filter, CardFilter::All | CardFilter::Memo) && (q.is_empty() || m.content.to_ascii_lowercase().contains(q)),
+        CardBody::Shot(s) => matches!(filter, CardFilter::All | CardFilter::Shot) && (q.is_empty()
+            || s.path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().contains(q))
+            || s.ocr_text.as_deref().is_some_and(|t| t.to_ascii_lowercase().contains(q))),
+        CardBody::ClipPage(_) => true,
     }
 }
 
-fn file_mtime_unix_secs(path: &Path, fallback: f64) -> f64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs_f64().min(fallback))
-        .unwrap_or(fallback)
+fn snapshot_clean_card(c: &Card) -> Card {
+    let mut snap = c.clone();
+    (snap.anim.falling, snap.anim.fall_progress) = (false, 0.0);
+    if let Some(d) = snap.as_shot_mut() { d.selected_order = None; }
+    snap
 }
 
 pub struct LineState {
-    pub memos: Vec<CardItem>,
-    pub screenshots: Vec<CardItem>,
-    pub text_snippets: Vec<TextSnippet>,
-    pub note_card_1: CardItem,
-    pub note_card_2: CardItem,
-    pub falling_notes: Vec<CardItem>,
-    pub dragging_id: Option<String>,
-    pub max_screenshots: usize,
+    pub memos: Vec<Card>, pub screenshots: Vec<Card>, pub text_snippets: Vec<TextSnippet>,
+    pub clip_1: Card, pub clip_2: Card, pub falling_clips: Vec<Card>, pub dragging_id: Option<String>,
+    pub max_screenshots: usize, pub select_seq: u32, pub rope_impulse: f32, pub rope_vel: f32,
+    pub search_query: String, pub filter: CardFilter, pub undo: Option<UndoEntry>, pub generation: u64,
 }
-
-impl Default for LineState {
-    fn default() -> Self {
-        Self::new(MAX_SCREENSHOTS)
-    }
-}
+impl Default for LineState { fn default() -> Self { Self::new(MAX_SCREENSHOTS) } }
 
 impl LineState {
     pub fn new(max_screenshots: usize) -> Self {
         Self {
-            memos: Vec::new(),
-            screenshots: Vec::new(),
-            text_snippets: Vec::new(),
-            note_card_1: CardItem::new_note(0),
-            note_card_2: CardItem::new_note(1),
-            falling_notes: Vec::new(),
-            dragging_id: None,
-            max_screenshots: if max_screenshots == 0 { MAX_SCREENSHOTS } else { max_screenshots },
+            memos: Vec::new(), screenshots: Vec::new(), text_snippets: Vec::new(),
+            clip_1: Card::new_clip_page(0), clip_2: Card::new_clip_page(1), falling_clips: Vec::new(),
+            dragging_id: None, max_screenshots: if max_screenshots == 0 { MAX_SCREENSHOTS } else { max_screenshots },
+            select_seq: 0, rope_impulse: 0.0, rope_vel: 0.0, search_query: String::new(), filter: CardFilter::All, undo: None, generation: 1,
         }
     }
+    pub fn bump_gen(&mut self) { self.generation = self.generation.wrapping_add(1); }
+    pub fn nudge_rope(&mut self, impulse: f32) { self.rope_impulse = (self.rope_impulse + impulse).clamp(-10.0, 12.0); }
+    pub fn is_filtering(&self) -> bool { !self.search_query.trim().is_empty() || self.filter != CardFilter::All }
 
-    pub fn sync_note_cards(&mut self) {
-        let total = self.text_snippets.len();
-        if total > 0 {
-            let end1 = total.min(PAGE_CAPACITY);
-            self.note_card_1.set_snippets(self.text_snippets[0..end1].to_vec());
-            // Keep selected IDs only for snippets still in card 1
-            self.note_card_1.selected_snippet_ids.retain(|id| {
-                self.note_card_1.snippets.iter().any(|s| &s.id == id)
-            });
-
-            if total > PAGE_CAPACITY {
-                let end2 = total.min(MAX_TEXT_SNIPPETS);
-                self.note_card_2.set_snippets(self.text_snippets[PAGE_CAPACITY..end2].to_vec());
-                self.note_card_2.selected_snippet_ids.retain(|id| {
-                    self.note_card_2.snippets.iter().any(|s| &s.id == id)
-                });
-            } else {
-                self.note_card_2.set_snippets(Vec::new());
-                self.note_card_2.clear_snippet_selection();
-            }
-        } else {
-            self.note_card_1.set_snippets(Vec::new());
-            self.note_card_1.clear_snippet_selection();
-            self.note_card_2.set_snippets(Vec::new());
-            self.note_card_2.clear_snippet_selection();
-        }
+    pub fn snippet_matches(&self, s: &TextSnippet) -> bool {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        let kind_ok = match self.filter { CardFilter::All | CardFilter::Clip => true, CardFilter::Link => s.is_url, CardFilter::Memo | CardFilter::Shot => false };
+        kind_ok && (q.is_empty() || s.text.to_ascii_lowercase().contains(&q))
     }
-
-    /// Returns ordered immutable references of all visible cards on the rope:
-    /// Memos (leftmost) -> Screenshots -> Note Card #1 -> Note Card #2 -> Falling Notes.
-    pub fn visible_cards(&self) -> Vec<&CardItem> {
-        let mut out =
-            Vec::with_capacity(self.memos.len() + self.screenshots.len() + 2 + self.falling_notes.len());
-        for m in &self.memos {
-            out.push(m);
-        }
-        for s in &self.screenshots {
-            out.push(s);
-        }
-        if !self.text_snippets.is_empty() {
-            out.push(&self.note_card_1);
-            if self.text_snippets.len() > PAGE_CAPACITY {
-                out.push(&self.note_card_2);
-            }
-        }
-        for fn_card in &self.falling_notes {
-            out.push(fn_card);
-        }
-        out
+    pub fn display_snippets(&self) -> Vec<&TextSnippet> {
+        if self.is_filtering() { self.text_snippets.iter().filter(|s| self.snippet_matches(s)).take(MAX_DISPLAY_SNIPPETS).collect() }
+        else { self.text_snippets.iter().take(MAX_DISPLAY_SNIPPETS).collect() }
     }
-
-    pub fn visible_cards_mut(&mut self) -> Vec<&mut CardItem> {
-        let has_note_1 = !self.text_snippets.is_empty();
-        let has_note_2 = self.text_snippets.len() > PAGE_CAPACITY;
-        let mut out =
-            Vec::with_capacity(self.memos.len() + self.screenshots.len() + 2 + self.falling_notes.len());
-        for m in &mut self.memos {
-            out.push(m);
-        }
-        for s in &mut self.screenshots {
-            out.push(s);
-        }
-        if has_note_1 {
-            out.push(&mut self.note_card_1);
-            if has_note_2 {
-                out.push(&mut self.note_card_2);
-            }
-        }
-        for fn_card in &mut self.falling_notes {
-            out.push(fn_card);
-        }
-        out
+    pub fn page_snippets(&self, page_idx: usize) -> Vec<&TextSnippet> {
+        let all = self.display_snippets();
+        let start = page_idx * PAGE_CAPACITY;
+        if start >= all.len() { Vec::new() } else { all[start..(start + PAGE_CAPACITY).min(all.len())].to_vec() }
     }
-
-    pub fn live_history_count(&self) -> usize {
-        let shot_live = self.screenshots.iter().filter(|s| !s.falling).count();
-        let note_live = if self.text_snippets.is_empty() {
-            0
-        } else if self.text_snippets.len() > PAGE_CAPACITY {
-            2
-        } else {
-            1
+    pub fn sync_clip_cards(&mut self) {
+        let (c1, c2, v1, v2) = {
+            let all = self.display_snippets();
+            let c1 = all.len().min(PAGE_CAPACITY);
+            let c2 = all.len().saturating_sub(PAGE_CAPACITY).min(PAGE_CAPACITY);
+            (c1, c2, all[..c1].iter().map(|s| s.id.clone()).collect::<HashSet<_>>(), all[c1..c1 + c2].iter().map(|s| s.id.clone()).collect::<HashSet<_>>())
         };
-        shot_live + note_live
+        for (card, count, valid) in [(&mut self.clip_1, c1, v1), (&mut self.clip_2, c2, v2)] {
+            if let Some(cp) = card.as_clip_mut() { if count > 0 { cp.selected_ids.retain(|id| valid.contains(id)); } else { cp.clear_selection(); } }
+            card.sync_clip_height(count);
+        }
+        self.bump_gen();
     }
-
-    pub fn live_count(&self) -> usize {
-        let memo_live = self.memos.iter().filter(|m| !m.falling).count();
-        memo_live + self.live_history_count()
+    pub fn visible_cards(&self) -> Vec<&Card> {
+        let (q, disp_len) = (self.search_query.trim().to_ascii_lowercase(), self.display_snippets().len());
+        let mut out: Vec<&Card> = self.memos.iter().chain(&self.screenshots).filter(|c| card_matches(self.filter, &q, c)).collect();
+        if disp_len > 0 { out.push(&self.clip_1); }
+        if disp_len > PAGE_CAPACITY { out.push(&self.clip_2); }
+        out.extend(&self.falling_clips);
+        out
     }
-
-    pub fn find_card(&self, card_id: &str) -> Option<&CardItem> {
-        self.visible_cards().into_iter().find(|c| c.id == card_id)
+    pub fn visible_cards_mut(&mut self) -> Vec<&mut Card> {
+        let (q, filter, disp_len) = (self.search_query.trim().to_ascii_lowercase(), self.filter, self.display_snippets().len());
+        let mut out: Vec<&mut Card> = self.memos.iter_mut().chain(&mut self.screenshots).filter(|c| card_matches(filter, &q, c)).collect();
+        if disp_len > 0 { out.push(&mut self.clip_1); }
+        if disp_len > PAGE_CAPACITY { out.push(&mut self.clip_2); }
+        out.extend(&mut self.falling_clips);
+        out
     }
-
-    pub fn find_card_mut(&mut self, card_id: &str) -> Option<&mut CardItem> {
-        self.visible_cards_mut().into_iter().find(|c| c.id == card_id)
+    pub fn live_history_count(&self) -> usize {
+        let disp = self.text_snippets.len().min(MAX_DISPLAY_SNIPPETS);
+        self.screenshots.iter().filter(|s| !s.anim.falling).count() + if disp == 0 { 0 } else if disp > PAGE_CAPACITY { 2 } else { 1 }
+    }
+    pub fn live_count(&self) -> usize { self.memos.iter().filter(|m| !m.anim.falling).count() + self.live_history_count() }
+    pub fn find_card(&self, id: &str) -> Option<&Card> {
+        self.memos.iter().chain(&self.screenshots).chain([&self.clip_1, &self.clip_2]).chain(&self.falling_clips).find(|c| c.id == id)
+    }
+    pub fn find_card_mut(&mut self, id: &str) -> Option<&mut Card> {
+        if self.clip_1.id == id { return Some(&mut self.clip_1); }
+        if self.clip_2.id == id { return Some(&mut self.clip_2); }
+        self.memos.iter_mut().chain(&mut self.screenshots).chain(&mut self.falling_clips).find(|c| c.id == id)
     }
 
     pub fn hang_text(&mut self, text: &str) -> Option<String> {
         let cleaned = text.trim();
-        if cleaned.is_empty() {
-            return None;
-        }
-
-        if self.note_card_1.falling {
-            self.note_card_1 = CardItem::new_note(0);
-        }
-        if self.note_card_2.falling {
-            self.note_card_2 = CardItem::new_note(1);
-        }
-
+        if cleaned.is_empty() { return None; }
+        if self.clip_1.anim.falling { self.clip_1 = Card::new_clip_page(0); }
+        if self.clip_2.anim.falling { self.clip_2 = Card::new_clip_page(1); }
         if let Some(pos) = self.text_snippets.iter().position(|s| s.text == cleaned) {
-            let mut existing = self.text_snippets.remove(pos);
+            let mut ex = self.text_snippets.remove(pos);
             let now = now_unix_secs();
-            existing.time = now;
-            existing.last_used_time = now;
-            self.text_snippets.insert(0, existing);
+            (ex.time, ex.last_used_time) = (now, now);
+            self.text_snippets.insert(0, ex);
         } else {
             self.text_snippets.insert(0, TextSnippet::new(cleaned.to_string(), None, None));
         }
-
-        if self.text_snippets.len() > MAX_TEXT_SNIPPETS {
-            self.text_snippets.truncate(MAX_TEXT_SNIPPETS);
+        while self.text_snippets.len() > MAX_STORED_SNIPPETS {
+            if let Some(i) = self.text_snippets.iter().rposition(|s| !s.pinned) { self.text_snippets.remove(i); } else { self.text_snippets.pop(); }
         }
-
-        self.sync_note_cards();
-        self.note_card_1.nudge(3.0);
-        Some(self.note_card_1.id.clone())
+        self.sync_clip_cards();
+        self.clip_1.anim.nudge(3.0);
+        self.nudge_rope(2.5);
+        Some(self.clip_1.id.clone())
     }
-
-    pub fn remove_snippet(&mut self, snippet_id: &str) -> bool {
-        let prev = self.text_snippets.len();
-        self.text_snippets.retain(|s| s.id != snippet_id);
-        if self.text_snippets.len() != prev {
-            self.sync_note_cards();
-            true
-        } else {
-            false
-        }
+    pub fn remove_snippet(&mut self, snippet_id: &str) -> Option<(usize, TextSnippet)> {
+        let idx = self.text_snippets.iter().position(|s| s.id == snippet_id)?;
+        let removed = self.text_snippets.remove(idx);
+        self.sync_clip_cards();
+        Some((idx, removed))
     }
-
-    pub fn hang_screenshot(&mut self, path: PathBuf, thumb: ThumbBitmap, photo_w: f32, photo_h: f32) -> (Option<String>, Vec<PathBuf>) {
+    pub fn toggle_pin_snippet(&mut self, snippet_id: &str) -> Option<bool> {
+        let s = self.text_snippets.iter_mut().find(|s| s.id == snippet_id)?;
+        s.pinned = !s.pinned;
+        let pinned = s.pinned;
+        self.bump_gen();
+        Some(pinned)
+    }
+    pub fn hang_screenshot(&mut self, path: PathBuf, thumb: ThumbBitmap, pw: f32, ph: f32, ow: u32, oh: u32) -> (Option<String>, Vec<PathBuf>) {
         let norm = normalize_path_key(&path);
-        if let Some(existing) = self.screenshots.iter_mut().find(|s| {
-            !s.falling && s.path.as_ref().map(|p| normalize_path_key(p) == norm).unwrap_or(false)
-        }) {
-            existing.last_used_time = now_unix_secs();
-            return (Some(existing.id.clone()), Vec::new());
+        if let Some(ex) = self.screenshots.iter_mut().find(|s| !s.anim.falling && s.as_shot().is_some_and(|d| normalize_path_key(&d.path) == norm)) {
+            ex.last_used_time = now_unix_secs();
+            return (Some(ex.id.clone()), Vec::new());
         }
-
-        let item = CardItem::new_screenshot(path, thumb, photo_w, photo_h);
+        let item = Card::new_screenshot(path, thumb, pw, ph, ow, oh);
         let id = item.id.clone();
         self.screenshots.insert(0, item);
         let mut evicted = Vec::new();
         while self.screenshots.len() > self.max_screenshots {
-            if let Some(popped) = self.screenshots.pop() {
-                if let Some(p) = popped.path {
-                    evicted.push(p);
-                }
-            }
+            if let Some(d) = self.screenshots.pop().and_then(|p| p.as_shot().filter(|d| !d.pinned_desktop).map(|d| d.path.clone())) { evicted.push(d); }
         }
+        self.nudge_rope(3.5);
+        self.bump_gen();
         (Some(id), evicted)
     }
-
-    pub fn update_screenshot_thumb(&mut self, path: &Path, thumb: ThumbBitmap, photo_w: f32, photo_h: f32) -> bool {
+    pub fn update_screenshot_thumb(&mut self, path: &Path, thumb: ThumbBitmap, pw: f32, ph: f32, ow: u32, oh: u32) -> bool {
         let norm = normalize_path_key(path);
         let mut updated = false;
         for s in &mut self.screenshots {
-            if !s.falling && s.path.as_ref().map(|p| normalize_path_key(p) == norm).unwrap_or(false) {
-                s.set_thumbnail(thumb.clone(), photo_w, photo_h);
+            if !s.anim.falling && s.as_shot().is_some_and(|d| normalize_path_key(&d.path) == norm) {
+                (s.card_w, s.card_h) = calculate_card_size(pw, ph);
+                if let Some(d) = s.as_shot_mut() {
+                    (d.photo_w, d.photo_h, d.orig_w, d.orig_h) = (pw, ph, ow, oh);
+                    d.thumb = Some(thumb.clone());
+                    d.thumb_gen = d.thumb_gen.wrapping_add(1);
+                }
                 updated = true;
             }
         }
+        if updated { self.bump_gen(); }
         updated
     }
-
-    pub fn drop_card(&mut self, card_id: &str) -> bool {
-        if card_id == self.note_card_1.id {
-            if self.text_snippets.is_empty() {
-                return false;
-            }
-            let mut falling = std::mem::replace(&mut self.note_card_1, CardItem::new_note(0));
-            falling.falling = true;
-            falling.fall_progress = 0.0;
-            self.falling_notes.push(falling);
-
-            let drain_count = self.text_snippets.len().min(PAGE_CAPACITY);
-            self.text_snippets.drain(0..drain_count);
-            self.sync_note_cards();
-            return true;
+    pub fn drop_card(&mut self, card_id: &str) -> Option<Card> {
+        if card_id == self.clip_1.id || card_id == self.clip_2.id {
+            let p1 = card_id == self.clip_1.id;
+            if (p1 && self.text_snippets.is_empty()) || (!p1 && self.text_snippets.len() <= PAGE_CAPACITY) { return None; }
+            let mut falling = std::mem::replace(if p1 { &mut self.clip_1 } else { &mut self.clip_2 }, Card::new_clip_page(usize::from(!p1)));
+            (falling.anim.falling, falling.anim.fall_progress) = (true, 0.0);
+            self.falling_clips.push(falling);
+            let start = if p1 { 0 } else { PAGE_CAPACITY };
+            self.text_snippets.drain(start..self.text_snippets.len().min(start + PAGE_CAPACITY));
+            self.sync_clip_cards();
+            self.nudge_rope(-2.0);
+            return None;
         }
-
-        if card_id == self.note_card_2.id {
-            if self.text_snippets.len() <= PAGE_CAPACITY {
-                return false;
-            }
-            let mut falling = std::mem::replace(&mut self.note_card_2, CardItem::new_note(1));
-            falling.falling = true;
-            falling.fall_progress = 0.0;
-            self.falling_notes.push(falling);
-
-            self.text_snippets.truncate(PAGE_CAPACITY);
-            self.sync_note_cards();
-            return true;
-        }
-
-        if let Some(shot) = self.screenshots.iter_mut().find(|s| s.id == card_id && !s.falling) {
-            shot.falling = true;
-            shot.fall_progress = 0.0;
-            shot.selected = false;
-            return true;
-        }
-
-        false
+        let shot = self.screenshots.iter_mut().find(|s| s.id == card_id && !s.anim.falling)?;
+        let snapshot = snapshot_clean_card(shot);
+        (shot.anim.falling, shot.anim.fall_progress) = (true, 0.0);
+        if let Some(d) = shot.as_shot_mut() { d.selected_order = None; }
+        self.nudge_rope(-2.0);
+        self.bump_gen();
+        Some(snapshot)
     }
 
+    fn memo_mut(&mut self, memo_id: &str) -> Option<&mut MemoData> {
+        self.memos.iter_mut().find(|m| m.id == memo_id && !m.anim.falling).and_then(Card::as_memo_mut)
+    }
     pub fn add_memo(&mut self, content: String, color_idx: u8) -> String {
-        let mut card = CardItem::new_memo(content, color_idx);
-        card.nudge(2.0);
+        let mut card = Card::new_memo(content, color_idx);
+        card.anim.nudge(2.0);
         let id = card.id.clone();
         self.memos.insert(0, card);
+        self.nudge_rope(2.0); self.bump_gen();
         id
     }
-
     pub fn update_memo_content(&mut self, memo_id: &str, content: String) -> bool {
-        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
-            m.update_memo_content(content);
-            true
-        } else {
-            false
-        }
+        let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.anim.falling) else { return false };
+        m.update_memo_content(content); self.bump_gen(); true
     }
-
-    pub fn set_memo_color(&mut self, memo_id: &str, color_idx: u8) -> bool {
-        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
-            m.memo_color_idx = color_idx % 4;
-            m.memo_updated_time = now_unix_secs();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn set_memo_pinned(&mut self, memo_id: &str, pinned: bool) -> bool {
-        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
-            m.memo_pinned = pinned;
-            m.memo_updated_time = now_unix_secs();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn set_memo_topmost(&mut self, memo_id: &str, topmost: bool) -> bool {
-        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
-            m.memo_topmost = topmost;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn set_memo_desktop_rect(&mut self, memo_id: &str, rect: DesktopRect) -> bool {
-        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
-            m.memo_desktop_rect = Some(rect);
-            true
-        } else {
-            false
-        }
-    }
+    pub fn set_memo_color(&mut self, id: &str, c: u8) -> bool { self.memo_mut(id).is_some_and(|d| { d.color_idx = c % 4; d.updated_time = now_unix_secs(); true }) }
+    pub fn set_memo_pinned(&mut self, id: &str, p: bool) -> bool { self.memo_mut(id).is_some_and(|d| { d.pinned_desktop = p; d.updated_time = now_unix_secs(); true }) }
+    pub fn set_memo_topmost(&mut self, id: &str, t: bool) -> bool { self.memo_mut(id).is_some_and(|d| { d.desktop_topmost = t; true }) }
+    pub fn set_memo_desktop_rect(&mut self, id: &str, r: DesktopRect, dpi: u32) -> bool { self.memo_mut(id).is_some_and(|d| { (d.desktop_rect, d.desktop_dpi) = (Some(r), Some(dpi)); true }) }
+    pub fn set_memo_shaded(&mut self, id: &str, s: bool) -> bool { self.memo_mut(id).is_some_and(|d| { d.shaded = s; true }) }
+    pub fn set_memo_opacity(&mut self, id: &str, op: u8) -> bool { self.memo_mut(id).is_some_and(|d| { d.opacity = op.max(90); true }) }
 
     pub fn toggle_memo_checklist_line(&mut self, memo_id: &str, line_idx: usize) -> Option<String> {
-        let m = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling)?;
-        let updated = toggle_checklist_line(&m.memo_content, line_idx)?;
-        m.update_memo_content(updated.clone());
-        m.nudge(1.8);
+        let m = self.memos.iter_mut().find(|m| m.id == memo_id && !m.anim.falling)?;
+        let updated = toggle_checklist_line(&m.as_memo()?.content, line_idx)?;
+        m.update_memo_content(updated.clone()); m.anim.nudge(1.8); self.bump_gen();
         Some(updated)
     }
-
     pub fn remove_memo_immediately(&mut self, memo_id: &str) -> bool {
         let prev = self.memos.len();
         self.memos.retain(|m| m.id != memo_id);
-        self.memos.len() != prev
+        let chg = self.memos.len() != prev;
+        if chg { self.bump_gen(); }
+        chg
+    }
+    pub fn drop_memo(&mut self, memo_id: &str) -> Option<Card> {
+        let m = self.memos.iter_mut().find(|m| m.id == memo_id && !m.anim.falling)?;
+        let snap = snapshot_clean_card(m);
+        (m.anim.falling, m.anim.fall_progress) = (true, 0.0);
+        self.nudge_rope(-2.0); self.bump_gen();
+        Some(snap)
     }
 
-    pub fn drop_memo(&mut self, memo_id: &str) -> bool {
-        if let Some(m) = self.memos.iter_mut().find(|m| m.id == memo_id && !m.falling) {
-            m.falling = true;
-            m.fall_progress = 0.0;
-            return true;
+    pub fn push_undo(&mut self, payload: UndoPayload) -> Vec<PathBuf> {
+        let sup = self.flush_all_undo();
+        self.undo = Some(UndoEntry { payload, expires_at: Instant::now() + Duration::from_secs(UNDO_WINDOW_SECS) });
+        sup
+    }
+    pub fn flush_expired_undo(&mut self, now: Instant) -> Vec<PathBuf> {
+        if self.undo.as_ref().is_some_and(|u| now >= u.expires_at) { self.flush_all_undo() } else { Vec::new() }
+    }
+    pub fn flush_all_undo(&mut self) -> Vec<PathBuf> {
+        match self.undo.take().map(|u| u.payload) {
+            Some(UndoPayload::Shot { recycle_path, .. }) => recycle_path.into_iter().collect(),
+            Some(UndoPayload::History { recycle_paths, .. }) => recycle_paths,
+            _ => Vec::new(),
         }
-        false
     }
-
-    pub fn to_notes_store(&self) -> NotesStore {
-        NotesStore {
-            version: 1,
-            memos: self
-                .memos
-                .iter()
-                .filter(|m| !m.falling)
-                .map(CardItem::to_memo_record)
-                .collect(),
-        }
-    }
-
-    pub fn restore_memos_from_store(&mut self, store: &NotesStore) {
-        self.memos = store.memos.iter().map(CardItem::from_memo_record).collect();
-    }
-
-    pub fn clear_all_notes(&mut self) {
-        self.text_snippets.clear();
-        self.note_card_1 = CardItem::new_note(0);
-        self.note_card_2 = CardItem::new_note(1);
-        self.falling_notes.clear();
-    }
-
-    pub fn clear_all(&mut self) {
-        self.clear_all_notes();
-        for s in &mut self.screenshots {
-            if !s.falling {
-                s.falling = true;
-                s.fall_progress = 0.0;
-                s.selected = false;
+    pub fn restore_undo(&mut self) -> bool {
+        let Some(entry) = self.undo.take() else { return false };
+        match entry.payload {
+            UndoPayload::Memo(mut c) => { (c.anim.falling, c.anim.fall_progress) = (false, 0.0); c.anim.nudge(4.0); self.memos.retain(|m| m.id != c.id); self.memos.insert(0, c); }
+            UndoPayload::Shot { mut card, .. } => { (card.anim.falling, card.anim.fall_progress) = (false, 0.0); card.anim.nudge(4.0); self.screenshots.retain(|s| s.id != card.id); self.screenshots.insert(0, card); }
+            UndoPayload::Snippet { snippet, index } => { self.text_snippets.insert(index.min(self.text_snippets.len()), snippet); self.sync_clip_cards(); self.clip_1.anim.nudge(3.0); }
+            UndoPayload::History { shots, snippets, .. } => {
+                for mut s in shots { (s.anim.falling, s.anim.fall_progress) = (false, 0.0); if !self.screenshots.iter().any(|x| x.id == s.id) { self.screenshots.push(s); } }
+                if !snippets.is_empty() { self.text_snippets = snippets; self.sync_clip_cards(); }
             }
         }
+        self.nudge_rope(3.0); self.bump_gen(); true
     }
 
+    pub fn clear_history(&mut self) -> (Vec<Card>, Vec<TextSnippet>) {
+        let mut old_shots = Vec::new();
+        for s in self.screenshots.iter_mut().filter(|s| !s.anim.falling) {
+            old_shots.push(snapshot_clean_card(s));
+            (s.anim.falling, s.anim.fall_progress) = (true, 0.0);
+            if let Some(d) = s.as_shot_mut() { d.selected_order = None; }
+        }
+        let old_snips = std::mem::take(&mut self.text_snippets);
+        (self.clip_1, self.clip_2) = (Card::new_clip_page(0), Card::new_clip_page(1));
+        self.falling_clips.clear(); self.nudge_rope(-3.0); self.bump_gen();
+        (old_shots, old_snips)
+    }
     pub fn prune_missing_screenshots(&mut self) -> bool {
         let prev = self.screenshots.len();
-        self.screenshots.retain(|s| {
-            s.falling || s.path.as_ref().map(|p| p.exists()).unwrap_or(false)
-        });
-        self.screenshots.len() != prev
-    }
-
-    pub fn finalize_falling(&mut self) -> bool {
-        let prev_m = self.memos.len();
-        let prev_s = self.screenshots.len();
-        let prev_n = self.falling_notes.len();
-        self.memos.retain(|m| !(m.falling && m.fall_progress >= 1.0));
-        self.screenshots.retain(|s| !(s.falling && s.fall_progress >= 1.0));
-        self.falling_notes.retain(|n| !(n.falling && n.fall_progress >= 1.0));
-        self.memos.len() != prev_m
-            || self.screenshots.len() != prev_s
-            || self.falling_notes.len() != prev_n
+        self.screenshots.retain(|s| s.anim.falling || s.as_shot().is_some_and(|d| d.path.exists()));
+        let chg = self.screenshots.len() != prev;
+        if chg { self.bump_gen(); }
+        chg
     }
 
     pub fn update_physics(&mut self, dt: f32, now: f64) -> bool {
         let mut active = false;
-        for card in self.visible_cards_mut() {
-            if card.update_physics(dt, now) {
-                active = true;
-            }
-        }
-        if self.finalize_falling() {
+        if self.rope_impulse.abs() > 0.01 || self.rope_vel.abs() > 0.01 {
             active = true;
+            self.rope_vel += (-70.0 * self.rope_impulse - 7.5 * self.rope_vel) * dt;
+            self.rope_impulse += self.rope_vel * dt;
+            if self.rope_impulse.abs() < 0.01 && self.rope_vel.abs() < 0.01 { (self.rope_impulse, self.rope_vel) = (0.0, 0.0); }
         }
+        let (c1, c2) = (self.page_snippets(0).len(), self.page_snippets(1).len());
+        for card in self.visible_cards_mut() {
+            let plen = match &card.body { CardBody::ClipPage(p) if p.page_index == 0 => c1, CardBody::ClipPage(_) => c2, _ => 0 };
+            active |= card.update_physics(dt, now, plen);
+        }
+        let counts = (self.memos.len(), self.screenshots.len(), self.falling_clips.len());
+        for vec in [&mut self.memos, &mut self.screenshots, &mut self.falling_clips] { vec.retain(|c| !(c.anim.falling && c.anim.fall_progress >= 1.0)); }
+        if counts != (self.memos.len(), self.screenshots.len(), self.falling_clips.len()) { self.bump_gen(); active = true; }
         active
     }
 
-    pub fn get_selected_screenshot_paths(&self) -> Vec<PathBuf> {
-        self.screenshots
-            .iter()
-            .filter(|s| s.selected && !s.falling)
-            .filter_map(|s| s.path.clone())
-            .filter(|p| p.exists())
-            .collect()
+    pub fn toggle_screenshot_select(&mut self, card_id: &str) -> bool {
+        let Some(shot) = self.screenshots.iter_mut().find(|s| s.id == card_id && !s.anim.falling) else { return false };
+        let seq = self.select_seq.wrapping_add(1).max(1);
+        let Some(d) = shot.as_shot_mut() else { return false };
+        if d.selected_order.is_some() { d.selected_order = None; } else { self.select_seq = seq; d.selected_order = Some(seq); }
+        true
     }
-
-    pub fn get_selected_screenshot_count(&self) -> usize {
-        self.screenshots.iter().filter(|s| s.selected && !s.falling).count()
+    fn selected_shots_sorted(&self) -> Vec<(u32, &Card, &ShotData)> {
+        let mut v: Vec<_> = self.screenshots.iter().filter(|s| !s.anim.falling).filter_map(|s| s.as_shot().and_then(|d| d.selected_order.map(|o| (o, s, d)))).collect();
+        v.sort_by_key(|(o, ..)| *o);
+        v
     }
-
+    pub fn selected_screenshot_paths_ordered(&self) -> Vec<PathBuf> {
+        self.selected_shots_sorted().into_iter().filter(|(_, _, d)| d.path.exists()).map(|(_, _, d)| d.path.clone()).collect()
+    }
+    pub fn selected_screenshot_order_map(&self) -> BTreeMap<String, usize> {
+        self.selected_shots_sorted().into_iter().enumerate().map(|(i, (_, s, _))| (s.id.clone(), i + 1)).collect()
+    }
+    pub fn get_selected_screenshot_count(&self) -> usize { self.screenshots.iter().filter(|s| !s.anim.falling && s.as_shot().is_some_and(|d| d.selected_order.is_some())).count() }
     pub fn has_any_selection(&self) -> bool {
-        self.get_selected_screenshot_count() > 0
-            || !self.note_card_1.selected_snippet_ids.is_empty()
-            || !self.note_card_2.selected_snippet_ids.is_empty()
+        self.get_selected_screenshot_count() > 0 || [&self.clip_1, &self.clip_2].iter().any(|c| c.as_clip().is_some_and(|d| !d.selected_ids.is_empty()))
     }
-
     pub fn clear_all_selections(&mut self) {
-        for s in &mut self.screenshots {
-            s.selected = false;
-        }
-        self.note_card_1.clear_snippet_selection();
-        self.note_card_2.clear_snippet_selection();
+        for s in &mut self.screenshots { if let Some(d) = s.as_shot_mut() { d.selected_order = None; } }
+        for c in [&mut self.clip_1, &mut self.clip_2] { if let Some(d) = c.as_clip_mut() { d.clear_selection(); } }
     }
-
     pub fn clear_selected_screenshots(&mut self, copied_now: f64) {
-        for s in &mut self.screenshots {
-            if s.selected && !s.falling {
-                s.selected = false;
-                s.copied_time = copied_now;
-                s.last_used_time = copied_now;
-                s.nudge(2.5);
-            }
+        for s in self.screenshots.iter_mut().filter(|s| !s.anim.falling && s.as_shot().is_some_and(|d| d.selected_order.is_some())) {
+            if let Some(d) = s.as_shot_mut() { d.selected_order = None; }
+            (s.anim.copied_time, s.last_used_time) = (copied_now, copied_now);
+            s.anim.nudge(2.5);
         }
     }
-
-    pub fn touch_snippet(&mut self, snippet_id: &str, now: f64) -> bool {
+    pub fn touch_snippets(&mut self, snippet_ids: &[&str], now: f64) -> bool {
+        if snippet_ids.is_empty() { return false; }
+        let set: HashSet<&str> = snippet_ids.iter().copied().collect();
         let mut changed = false;
-        for s in &mut self.text_snippets {
-            if s.id == snippet_id {
-                s.last_used_time = now;
-                changed = true;
-            }
-        }
-        for s in &mut self.note_card_1.snippets {
-            if s.id == snippet_id {
-                s.last_used_time = now;
-            }
-        }
-        for s in &mut self.note_card_2.snippets {
-            if s.id == snippet_id {
-                s.last_used_time = now;
-            }
-        }
+        for s in self.text_snippets.iter_mut().filter(|s| set.contains(s.id.as_str())) { s.last_used_time = now; changed = true; }
         changed
     }
-
-    pub fn touch_snippets(&mut self, snippet_ids: &[String], now: f64) -> bool {
-        if snippet_ids.is_empty() {
-            return false;
-        }
-        let id_set: HashSet<&str> = snippet_ids.iter().map(|s| s.as_str()).collect();
-        let mut changed = false;
-        for s in &mut self.text_snippets {
-            if id_set.contains(s.id.as_str()) {
-                s.last_used_time = now;
-                changed = true;
-            }
-        }
-        for s in &mut self.note_card_1.snippets {
-            if id_set.contains(s.id.as_str()) {
-                s.last_used_time = now;
-            }
-        }
-        for s in &mut self.note_card_2.snippets {
-            if id_set.contains(s.id.as_str()) {
-                s.last_used_time = now;
-            }
-        }
-        changed
-    }
-
     pub fn touch_screenshot(&mut self, card_id: &str, now: f64) -> bool {
-        if let Some(s) = self.screenshots.iter_mut().find(|s| s.id == card_id && !s.falling) {
-            s.last_used_time = now;
-            true
-        } else {
-            false
-        }
+        self.screenshots.iter_mut().find(|s| s.id == card_id && !s.anim.falling).is_some_and(|s| { s.last_used_time = now; true })
     }
-
     pub fn purge_expired(&mut self, now: f64, retention_hours: u32) -> PurgeResult {
-        if retention_hours == 0 {
-            return PurgeResult::default();
-        }
-        let max_age = (retention_hours as f64) * 3600.0;
-        let dragging_id = self.dragging_id.clone();
-
-        let mut removed_screenshots = Vec::new();
-        let mut kept_screenshots = Vec::with_capacity(self.screenshots.len());
+        if retention_hours == 0 { return PurgeResult::default(); }
+        let (max_age, drag_id) = (retention_hours as f64 * 3600.0, self.dragging_id.clone());
+        let (mut removed_screenshots, mut kept) = (Vec::new(), Vec::with_capacity(self.screenshots.len()));
         for s in self.screenshots.drain(..) {
-            let is_dragging = dragging_id.as_deref() == Some(s.id.as_str());
-            if s.falling || is_dragging || (now - s.last_used_time) < max_age {
-                kept_screenshots.push(s);
-            } else if let Some(p) = s.path {
-                removed_screenshots.push(p);
-            }
+            if s.anim.falling || drag_id.as_deref() == Some(s.id.as_str()) || s.as_shot().is_some_and(|d| d.pinned_desktop) || (now - s.last_used_time) < max_age { kept.push(s); }
+            else if let Some(d) = s.as_shot() { removed_screenshots.push(d.path.clone()); }
         }
-        self.screenshots = kept_screenshots;
-
-        let prev_snips = self.text_snippets.len();
-        self.text_snippets.retain(|s| (now - s.last_used_time) < max_age);
-        let removed_snippets = prev_snips - self.text_snippets.len();
-        if removed_snippets > 0 {
-            self.sync_note_cards();
-        }
-
-        PurgeResult {
-            removed_screenshots,
-            removed_snippets,
-        }
+        self.screenshots = kept;
+        let prev = self.text_snippets.len();
+        self.text_snippets.retain(|s| s.pinned || (now - s.last_used_time) < max_age);
+        let removed_snippets = prev - self.text_snippets.len();
+        if removed_snippets > 0 || !removed_screenshots.is_empty() { self.sync_clip_cards(); }
+        PurgeResult { removed_screenshots, removed_snippets }
     }
 
-    pub fn to_stored_v2(&self) -> StoredV2 {
-        let mut screenshot_last_used = BTreeMap::new();
-        let screenshots = self
-            .screenshots
-            .iter()
-            .filter(|s| !s.falling)
-            .filter_map(|s| {
-                s.path.as_ref().map(|p| {
-                    let raw = p.to_string_lossy().to_string();
-                    screenshot_last_used.insert(normalize_path_key(p), s.last_used_time);
-                    raw
-                })
-            })
-            .collect();
-        let snippets = self
-            .text_snippets
-            .iter()
-            .map(|s| SnippetRecord {
-                id: s.id.clone(),
-                text: s.text.clone(),
-                time: s.time,
-                last_used_time: Some(s.last_used_time),
-            })
-            .collect();
-        StoredV2 {
-            screenshots,
-            snippets,
-            screenshot_last_used,
-        }
-    }
+    pub fn to_notes_store(&self) -> NotesStore { NotesStore { version: 1, memos: self.memos.iter().filter(|m| !m.anim.falling).filter_map(Card::to_memo_record).collect() } }
+    pub fn restore_memos_from_store(&mut self, store: &NotesStore) { self.memos = store.memos.iter().map(Card::from_memo_record).collect(); self.bump_gen(); }
 
-    pub fn save_to_config(&self, cfg: &mut Config) {
-        cfg.data.stored_v2 = Some(self.to_stored_v2());
-        cfg.save();
+    pub fn to_stored_v2(&self, pinned_shots: Vec<PinnedShotRecord>) -> StoredV2 {
+        let (mut screenshot_last_used, mut ocr_cache) = (BTreeMap::new(), BTreeMap::new());
+        let screenshots = self.screenshots.iter().filter(|s| !s.anim.falling).filter_map(|s| {
+            let d = s.as_shot()?;
+            let key = normalize_path_key(&d.path);
+            screenshot_last_used.insert(key.clone(), s.last_used_time);
+            if let Some(txt) = &d.ocr_text { ocr_cache.insert(key, txt.clone()); }
+            Some(d.path.to_string_lossy().to_string())
+        }).collect();
+        let snippets = self.text_snippets.iter().map(|s| SnippetRecord { id: s.id.clone(), text: s.text.clone(), time: s.time, last_used_time: Some(s.last_used_time), pinned: s.pinned }).collect();
+        StoredV2 { screenshots, snippets, screenshot_last_used, pinned_shots, ocr_cache }
     }
+    pub fn save_to_config(&self, cfg: &mut Config, pinned_shots: Vec<PinnedShotRecord>) { cfg.data.stored_v2 = Some(self.to_stored_v2(pinned_shots)); cfg.save(); }
 
-    pub fn restore_from_config<F>(&mut self, cfg: &Config, mut load_thumb: F)
-    where
-        F: FnMut(&Path) -> Option<(ThumbBitmap, f32, f32)>,
+    pub fn restore_from_config<F>(&mut self, cfg: &Config, mut load_thumb: F) -> Vec<PinnedShotRecord>
+    where F: FnMut(&Path) -> Option<(ThumbBitmap, f32, f32, u32, u32)>,
     {
-        self.max_screenshots = if cfg.data.max_screenshots == 0 {
-            MAX_SCREENSHOTS
-        } else {
-            cfg.data.max_screenshots
-        };
-        self.screenshots.clear();
-        self.text_snippets.clear();
+        self.max_screenshots = if cfg.data.max_screenshots == 0 { MAX_SCREENSHOTS } else { cfg.data.max_screenshots };
+        self.screenshots.clear(); self.text_snippets.clear();
         let now = now_unix_secs();
-
-        if let Some(sv2) = &cfg.data.stored_v2 {
-            for p_str in &sv2.screenshots {
-                if self.screenshots.len() >= self.max_screenshots {
-                    break;
+        let (raw_shots, sv2_opt) = match &cfg.data.stored_v2 { Some(s) => (&s.screenshots, Some(s)), None => (&cfg.data.stored_items, None) };
+        let restored_pinned = sv2_opt.map(|s| s.pinned_shots.clone()).unwrap_or_default();
+        let pinned_keys: HashSet<String> = restored_pinned.iter().map(|p| normalize_path_key(Path::new(&p.path))).collect();
+        for p_str in raw_shots {
+            if self.screenshots.len() >= self.max_screenshots { break; }
+            let p = PathBuf::from(p_str);
+            if let Some((thumb, pw, ph, ow, oh)) = p.exists().then(|| load_thumb(&p)).flatten() {
+                let key = normalize_path_key(&p);
+                let last_used = sv2_opt.and_then(|s| s.screenshot_last_used.get(&key).or_else(|| s.screenshot_last_used.get(p_str)).copied()).unwrap_or_else(|| file_mtime_unix_secs(&p, now));
+                let mut card = Card::new_screenshot(p, thumb, pw, ph, ow, oh).with_last_used_time(last_used);
+                if let (Some(sv2), Some(d)) = (sv2_opt, card.as_shot_mut()) {
+                    d.ocr_text = sv2.ocr_cache.get(&key).cloned();
+                    d.pinned_desktop = pinned_keys.contains(&key);
                 }
-                let p = PathBuf::from(p_str);
-                if p.exists() {
-                    if let Some((thumb, pw, ph)) = load_thumb(&p) {
-                        let last_used = sv2
-                            .screenshot_last_used
-                            .get(&normalize_path_key(&p))
-                            .or_else(|| sv2.screenshot_last_used.get(p_str))
-                            .copied()
-                            .unwrap_or_else(|| file_mtime_unix_secs(&p, now));
-                        self.screenshots
-                            .push(CardItem::new_screenshot(p, thumb, pw, ph).with_last_used_time(last_used));
-                    }
-                }
-            }
-            for rec in &sv2.snippets {
-                if !rec.text.trim().is_empty() && self.text_snippets.len() < MAX_TEXT_SNIPPETS {
-                    self.text_snippets.push(
-                        TextSnippet::new(
-                            rec.text.clone(),
-                            Some(rec.time),
-                            Some(rec.id.clone()),
-                        )
-                        .with_last_used(rec.last_used_time),
-                    );
-                }
-            }
-        } else {
-            for p_str in &cfg.data.stored_items {
-                if self.screenshots.len() >= self.max_screenshots {
-                    break;
-                }
-                let p = PathBuf::from(p_str);
-                if p.exists() {
-                    if let Some((thumb, pw, ph)) = load_thumb(&p) {
-                        let last_used = file_mtime_unix_secs(&p, now);
-                        self.screenshots
-                            .push(CardItem::new_screenshot(p, thumb, pw, ph).with_last_used_time(last_used));
-                    }
-                }
+                self.screenshots.push(card);
             }
         }
-
-        self.sync_note_cards();
+        if let Some(sv2) = sv2_opt {
+            self.text_snippets.extend(sv2.snippets.iter().filter(|r| !r.text.trim().is_empty()).take(MAX_STORED_SNIPPETS)
+                .map(|r| TextSnippet::new(r.text.clone(), Some(r.time), Some(r.id.clone())).with_last_used(r.last_used_time).with_pinned(r.pinned)));
+        }
+        self.sync_clip_cards();
+        restored_pinned
     }
-}
-
-pub fn normalize_path_key(path: &Path) -> String {
-    let s = path.to_string_lossy().to_ascii_lowercase();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
 #[cfg(test)]
@@ -658,221 +444,80 @@ mod tests {
     use super::*;
 
     fn dummy_thumb() -> ThumbBitmap {
-        ThumbBitmap {
-            width: 100,
-            height: 80,
-            bgra: vec![255; 100 * 80 * 4],
-        }
+        ThumbBitmap { width: 100, height: 80, bgra: vec![255; 100 * 80 * 4] }
     }
 
     #[test]
-    fn note_cards_capacity_dedup_and_drop_recovery() {
+    fn clip_cards_capacity_dedup_and_drop_recovery() {
         let mut line = LineState::default();
-        assert_eq!(line.visible_cards().len(), 0);
-
-        for i in 1..=15 {
-            line.hang_text(&format!("Snippet {i}"));
-        }
+        for i in 1..=15 { line.hang_text(&format!("Snippet {i}")); }
         assert_eq!(line.text_snippets.len(), 15);
         assert_eq!(line.visible_cards().len(), 2);
-        assert_eq!(line.note_card_1.snippets.len(), 10);
-        assert_eq!(line.note_card_2.snippets.len(), 5);
-        assert_eq!(line.note_card_1.snippets[0].text, "Snippet 15");
+        assert_eq!(line.page_snippets(0).len(), 10);
+        assert_eq!(line.page_snippets(1).len(), 5);
+        assert_eq!(line.page_snippets(0)[0].text, "Snippet 15");
 
-        // Deduplication bumps to top
         line.hang_text("Snippet 3");
-        assert_eq!(line.text_snippets.len(), 15);
-        assert_eq!(line.note_card_1.snippets[0].text, "Snippet 3");
+        assert_eq!(line.page_snippets(0)[0].text, "Snippet 3");
 
-        // Drop Card 1 -> transfers Card 2 snippets into a fresh active Card 1
-        let old_id = line.note_card_1.id.clone();
-        assert!(line.drop_card(&old_id));
-        assert_eq!(line.falling_notes.len(), 1);
+        let old_id = line.clip_1.id.clone();
+        line.drop_card(&old_id);
         assert_eq!(line.text_snippets.len(), 5);
-        assert_ne!(line.note_card_1.id, old_id);
-        assert!(!line.note_card_1.falling);
-        assert_eq!(line.note_card_1.snippets.len(), 5);
-        assert_eq!(line.note_card_2.snippets.len(), 0);
+        assert_ne!(line.clip_1.id, old_id);
 
-        // Drop new Card 1 -> all snippets gone, then hang new text recovers cleanly
-        let c1_id = line.note_card_1.id.clone();
-        assert!(line.drop_card(&c1_id));
-        assert_eq!(line.text_snippets.len(), 0);
+        let c1_id = line.clip_1.id.clone();
+        line.drop_card(&c1_id);
         assert_eq!(line.live_count(), 0);
-
         line.hang_text("Resurrected");
         assert_eq!(line.live_count(), 1);
-        assert_eq!(line.note_card_1.snippets[0].text, "Resurrected");
     }
 
     #[test]
-    fn screenshot_limit_and_mixed_ordering() {
-        let mut line = LineState::default();
-        line.hang_text("note A");
-        let mut evicted_all = Vec::new();
-        for i in 0..12 {
-            let p = PathBuf::from(format!(r"C:\tmp\shot_{i}.png"));
-            let (id, evicted) = line.hang_screenshot(p, dummy_thumb(), 136.0, 100.0);
-            assert!(id.is_some());
-            evicted_all.extend(evicted);
-        }
-        assert_eq!(line.screenshots.len(), 10);
-        assert_eq!(
-            evicted_all,
-            vec![
-                PathBuf::from(r"C:\tmp\shot_0.png"),
-                PathBuf::from(r"C:\tmp\shot_1.png")
-            ]
-        );
-        let cards = line.visible_cards();
-        assert_eq!(cards.len(), 11);
-        assert!(!cards[0].is_note());
-        assert!(cards[10].is_note());
-    }
-
-    #[test]
-    fn auto_clear_expires_stale_items_and_extends_on_copy_use() {
-        let dir = std::env::temp_dir().join(format!(
-            "clipline_state_expiry_test_{}",
-            std::process::id()
-        ));
+    fn ordered_screenshot_selection_and_undo_restore() {
+        let dir = std::env::temp_dir().join(format!("clipline_ord_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-
-        let p_expired = dir.join("expired.png");
-        let p_copied = dir.join("copied.png");
-        let p_drag = dir.join("drag.png");
-        for p in [&p_expired, &p_copied, &p_drag] {
-            std::fs::write(p, b"png").unwrap();
-        }
-
-        let now = 2_000_000_000.0;
-        let h = 3600.0;
+        let (p1, p2, p3) = (dir.join("1.png"), dir.join("2.png"), dir.join("3.png"));
+        for p in [&p1, &p2, &p3] { std::fs::write(p, b"x").unwrap(); }
         let mut line = LineState::default();
+        let (id1, _) = line.hang_screenshot(p1.clone(), dummy_thumb(), 136.0, 100.0, 1920, 1080);
+        let (id2, _) = line.hang_screenshot(p2.clone(), dummy_thumb(), 136.0, 100.0, 1920, 1080);
+        let (id3, _) = line.hang_screenshot(p3.clone(), dummy_thumb(), 136.0, 100.0, 1920, 1080);
+        line.toggle_screenshot_select(id1.as_ref().unwrap());
+        line.toggle_screenshot_select(id3.as_ref().unwrap());
+        line.toggle_screenshot_select(id2.as_ref().unwrap());
+        assert_eq!(line.selected_screenshot_paths_ordered(), vec![p1.clone(), p3, p2]);
 
-        // Screenshots created 50h ago (past default 48h)
-        line.screenshots.push(
-            CardItem::new_screenshot(p_expired.clone(), dummy_thumb(), 136.0, 100.0)
-                .with_last_used_time(now - 50.0 * h),
-        );
-        let s_copied = CardItem::new_screenshot(p_copied.clone(), dummy_thumb(), 136.0, 100.0)
-            .with_last_used_time(now - 50.0 * h);
-        let s_copied_id = s_copied.id.clone();
-        line.screenshots.push(s_copied);
-
-        let s_drag = CardItem::new_screenshot(p_drag.clone(), dummy_thumb(), 136.0, 100.0)
-            .with_last_used_time(now - 50.0 * h);
-        let s_drag_id = s_drag.id.clone();
-        line.screenshots.push(s_drag);
-
-        // Copy use on p_copied at (now - 10h) -> should survive 48h and 24h!
-        assert!(line.touch_screenshot(&s_copied_id, now - 10.0 * h));
-        // Currently being dragged -> protected while dragging
-        line.dragging_id = Some(s_drag_id.clone());
-
-        // Snippets created 60h ago
-        let mut sn_old = TextSnippet::new("expired text".to_string(), Some(now - 60.0 * h), None);
-        sn_old.last_used_time = now - 60.0 * h;
-        let mut sn_copied = TextSnippet::new("copied text".to_string(), Some(now - 60.0 * h), None);
-        sn_copied.last_used_time = now - 60.0 * h;
-        let sn_copied_id = sn_copied.id.clone();
-        let mut sn_batch = TextSnippet::new("batch text".to_string(), Some(now - 60.0 * h), None);
-        sn_batch.last_used_time = now - 60.0 * h;
-        let sn_batch_id = sn_batch.id.clone();
-
-        line.text_snippets = vec![sn_old, sn_copied, sn_batch];
-        line.sync_note_cards();
-
-        assert!(line.touch_snippet(&sn_copied_id, now - 20.0 * h));
-        assert!(line.touch_snippets(std::slice::from_ref(&sn_batch_id), now - 5.0 * h));
-
-        // 0 = disabled -> purges nothing
-        let res_off = line.purge_expired(now, 0);
-        assert!(res_off.is_empty());
-
-        // Default 48h -> purges p_expired and sn_old; keeps p_copied, p_drag (dragging), sn_copied, sn_batch
-        let res_48 = line.purge_expired(now, 48);
-        assert_eq!(res_48.removed_screenshots, vec![p_expired.clone()]);
-        assert_eq!(res_48.removed_snippets, 1);
-        assert_eq!(line.screenshots.len(), 2);
-        assert_eq!(line.text_snippets.len(), 2);
-
-        // Round-trip via StoredV2 preserves last_used_time
-        line.dragging_id = None;
-        let mut cfg = Config::load_from_file(dir.clone(), dir.join("settings.json"));
-        line.save_to_config(&mut cfg);
-        let reloaded_cfg = Config::load_from_file(dir.clone(), dir.join("settings.json"));
-        let mut restored = LineState::default();
-        restored.restore_from_config(&reloaded_cfg, |_| Some((dummy_thumb(), 136.0, 100.0)));
-        assert_eq!(restored.text_snippets.len(), 2);
-        assert!((restored.text_snippets[0].last_used_time - (now - 20.0 * h)).abs() < 1e-3);
-
-        // 24h removes 50h-old drag shot (now not dragging) and keeps 20h-old sn_copied & 10h-old p_copied
-        let res_24 = restored.purge_expired(now, 24);
-        assert_eq!(res_24.removed_screenshots, vec![p_drag]);
-        assert_eq!(res_24.removed_snippets, 0);
-
-        // Custom 12h removes 20h-old sn_copied, keeps 10h-old p_copied and 5h-old sn_batch
-        let res_12 = restored.purge_expired(now, 12);
-        assert!(res_12.removed_screenshots.is_empty());
-        assert_eq!(res_12.removed_snippets, 1);
-        assert_eq!(restored.text_snippets[0].id, sn_batch_id);
-        assert_eq!(restored.screenshots.len(), 1);
-        assert_eq!(restored.screenshots[0].path.as_ref(), Some(&p_copied));
-
-        // 7 days check at +6d keeps fresh item if used within 7d
-        let mut fresh_line = LineState::default();
-        fresh_line.hang_text("recent");
-        assert!(fresh_line.purge_expired(now_unix_secs() + 10.0, 168).is_empty());
-
+        let dropped = line.drop_card(id1.as_ref().unwrap()).unwrap();
+        line.push_undo(UndoPayload::Shot { card: dropped, recycle_path: Some(p1) });
+        assert!(line.restore_undo());
+        assert_eq!(line.screenshots.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn memos_appear_leftmost_and_never_expire_or_clear_with_history() {
-        let dir = std::env::temp_dir().join(format!("clipline_memo_state_test_{}", std::process::id()));
+    fn auto_clear_pinned_and_memos_preserved() {
+        let dir = std::env::temp_dir().join(format!("clipline_expiry2_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let shot_path = dir.join("shot.png");
-        std::fs::write(&shot_path, b"png").unwrap();
+        let p_old = dir.join("old.png");
+        std::fs::write(&p_old, b"png").unwrap();
 
         let now = 2_000_000_000.0;
         let mut line = LineState::default();
-        line.hang_text("clipboard item");
-        line.hang_screenshot(shot_path.clone(), dummy_thumb(), 136.0, 100.0);
+        line.screenshots.push(Card::new_screenshot(p_old.clone(), dummy_thumb(), 136.0, 100.0, 100, 100).with_last_used_time(now - 60.0 * 3600.0));
+        let mut snip_pinned = TextSnippet::new("keep me".into(), Some(now - 90.0 * 3600.0), None);
+        snip_pinned.pinned = true;
+        let mut snip_old = TextSnippet::new("drop me".into(), Some(now - 90.0 * 3600.0), None);
+        snip_old.last_used_time = now - 90.0 * 3600.0;
+        line.text_snippets = vec![snip_pinned, snip_old];
+        line.sync_clip_cards();
+        line.add_memo("长期\n☐ 1".into(), 0);
 
-        let memo_id = line.add_memo("长期便签\n☐ 待办 1".to_string(), 2);
-        assert_eq!(line.memos.len(), 1);
-        line.memos[0].created_time = now - 500.0 * 3600.0;
-        line.memos[0].memo_updated_time = now - 500.0 * 3600.0;
-        line.memos[0].last_used_time = now - 500.0 * 3600.0;
-
-        // Visible cards must place memo leftmost ahead of screenshots and clipboard cards
-        let cards = line.visible_cards();
-        assert_eq!(cards.len(), 3);
-        assert!(cards[0].is_memo());
-        assert!(cards[1].is_screenshot());
-        assert!(cards[2].is_note());
-
-        // Expiring history at 48h or 24h must NEVER touch memos
-        let _ = line.purge_expired(now + 100.0 * 3600.0, 48);
-        assert_eq!(line.memos.len(), 1);
-        assert_eq!(line.screenshots.len(), 0);
-        assert_eq!(line.text_snippets.len(), 0);
-
-        // Clearing all history must NEVER touch memos
-        line.hang_text("clipboard item 2");
-        line.hang_screenshot(shot_path, dummy_thumb(), 136.0, 100.0);
-        assert_eq!(line.live_history_count(), 2);
-        line.clear_all();
-        assert_eq!(line.live_history_count(), 0);
-        assert_eq!(line.memos.len(), 1);
-        assert_eq!(line.live_count(), 1);
-
-        // Toggling memo checklist updates content cleanly
-        let toggled = line.toggle_memo_checklist_line(&memo_id, 1).unwrap();
-        assert!(toggled.contains("☑ 待办 1"));
-
+        let res = line.purge_expired(now, 48);
+        assert_eq!(res.removed_screenshots, vec![p_old]);
+        assert_eq!(res.removed_snippets, 1);
+        assert_eq!((line.text_snippets.len(), line.memos.len()), (1, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

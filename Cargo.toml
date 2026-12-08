@@ -1,6 +1,6 @@
 [package]
 name = "clipline"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 description = "ClipLine (桌贴) - Windows native top clothesline screenshot & sticky note organizer"
 
@@ -14,8 +14,15 @@ serde_json = "1"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
+    "Foundation",
+    "Foundation_Collections",
     "Foundation_Numerics",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",

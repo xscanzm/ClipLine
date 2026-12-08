@@ -1,14 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
-};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
     FILE_ACTION_RENAMED_NEW_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
@@ -16,52 +15,40 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-use crate::clipboard::{fnv1a_64, is_image_path};
-use crate::config::{
-    get_default_pictures_screenshots, get_desktop_dir, get_inbox_dir,
-};
 use crate::imaging::{
-    dib_bytes_to_png_and_thumb, load_thumbnail_from_bytes, load_thumbnail_from_file,
-    stitch_images_vertically,
+    dib_bytes_to_png_and_thumb, image_file_to_dib_bytes, load_thumbnail_from_bytes,
+    load_thumbnail_from_file, recognize_text_from_file, stitch_images, OcrError, StitchDir, ThumbLoadResult,
 };
 use crate::model::ThumbBitmap;
-use crate::shell_ops::{strip_unc_prefix, unique_destination};
-use crate::state::normalize_path_key;
+use crate::storage::{get_default_pictures_screenshots, get_desktop_dir, get_inbox_dir};
+use crate::sys::{normalize_path_key, send_to_recycle_bin, strip_unc_prefix, unique_destination};
+use crate::transfer::{is_image_path, sampled_content_hash};
 
 pub const WM_APP_WORKER_EVENT: u32 = WM_APP + 10;
 
 #[derive(Debug)]
 pub enum WorkerEvent {
-    NewScreenshot {
-        path: PathBuf,
-        thumb: ThumbBitmap,
-        photo_w: f32,
-        photo_h: f32,
-    },
-    ThumbReloaded {
-        path: PathBuf,
-        thumb: ThumbBitmap,
-        photo_w: f32,
-        photo_h: f32,
-    },
-    StitchFinished {
-        temp_png_path: PathBuf,
-        dib_bytes: Vec<u8>,
-    },
+    NewScreenshot { path: PathBuf, thumb: ThumbBitmap, photo_w: f32, photo_h: f32, orig_w: u32, orig_h: u32 },
+    ThumbReloaded { path: PathBuf, thumb: ThumbBitmap, photo_w: f32, photo_h: f32, orig_w: u32, orig_h: u32 },
+    StitchFinished { temp_png_path: PathBuf, png_bytes: Vec<u8>, dib_bytes: Vec<u8> },
+    ScreenshotCopyReady { card_id: String, path: PathBuf, png_bytes: Option<Vec<u8>>, dib_bytes: Option<Vec<u8>> },
+    MultiScreenshotCopyReady { paths: Vec<PathBuf>, png_bytes: Option<Vec<u8>>, dib_bytes: Option<Vec<u8>> },
+    OcrFinished { card_id: String, path: PathBuf, result: Result<String, OcrError> },
 }
 
 pub enum WorkerTask {
     ProcessClipboardPng(Vec<u8>),
     ProcessClipboardDib(Vec<u8>),
-    LoadImageFile {
-        path: PathBuf,
-        move_to_inbox: bool,
-    },
-    StitchImages(Vec<PathBuf>),
+    LoadImageFile { path: PathBuf, move_to_inbox: bool },
+    StitchImages { paths: Vec<PathBuf>, dir: StitchDir },
+    PrepareSingleCopy { card_id: String, path: PathBuf },
+    PrepareMultiCopy(Vec<PathBuf>),
+    OcrImage { card_id: String, path: PathBuf },
     WatchMarkup(PathBuf),
     ReloadMarkupThumb(PathBuf),
     RecycleFiles(Vec<PathBuf>),
@@ -77,335 +64,153 @@ pub struct WorkerBridge {
 }
 
 impl WorkerBridge {
-    pub fn send_clipboard_png(&self, bytes: Vec<u8>) {
-        let hash = fnv1a_64(&bytes[..bytes.len().min(65536)]) ^ (bytes.len() as u64);
-        if self.is_dup_hash(hash) {
-            return;
-        }
-        let _ = self.tx.send(WorkerTask::ProcessClipboardPng(bytes));
-    }
-
-    pub fn send_clipboard_dib(&self, bytes: Vec<u8>) {
-        let hash = fnv1a_64(&bytes[..bytes.len().min(65536)]) ^ (bytes.len() as u64);
-        if self.is_dup_hash(hash) {
-            return;
-        }
-        let _ = self.tx.send(WorkerTask::ProcessClipboardDib(bytes));
-    }
-
-    pub fn check_and_mark_text_hash(&self, text: &str) -> bool {
-        let hash = fnv1a_64(text.as_bytes()) ^ 0xA5A5_5A5A_u64;
-        self.is_dup_hash(hash)
-    }
-
     fn is_dup_hash(&self, hash: u64) -> bool {
-        if let Ok(mut guard) = self.last_clip_hash.lock() {
-            if *guard == Some(hash) {
-                return true;
-            }
-            *guard = Some(hash);
-        }
-        false
+        self.last_clip_hash.lock().is_ok_and(|mut g| {
+            let dup = *g == Some(hash);
+            if !dup { *g = Some(hash); }
+            dup
+        })
     }
-
-    pub fn load_clipboard_files(&self, files: Vec<PathBuf>) {
+    pub fn send_clipboard_png(&self, bytes: Vec<u8>) {
+        if !self.is_dup_hash(sampled_content_hash(&bytes) ^ 0x1111) { let _ = self.tx.send(WorkerTask::ProcessClipboardPng(bytes)); }
+    }
+    pub fn send_clipboard_dib(&self, bytes: Vec<u8>) {
+        if !self.is_dup_hash(sampled_content_hash(&bytes) ^ 0x2222) { let _ = self.tx.send(WorkerTask::ProcessClipboardDib(bytes)); }
+    }
+    pub fn check_and_mark_text_hash(&self, text: &str) -> bool {
+        self.is_dup_hash(sampled_content_hash(text.as_bytes()) ^ 0xA5A5_5A5A)
+    }
+    pub fn load_clipboard_files(&self, files: Vec<PathBuf>, move_to_inbox: bool) {
         for p in files {
-            let key = normalize_path_key(&p);
-            let is_new = self
-                .known_files
-                .lock()
-                .map(|mut kf| kf.insert(key))
-                .unwrap_or(true);
-            if is_new {
-                let _ = self.tx.send(WorkerTask::LoadImageFile {
-                    path: p,
-                    move_to_inbox: false,
-                });
+            if self.known_files.lock().map(|mut kf| kf.insert(normalize_path_key(&p))).unwrap_or(true) {
+                let _ = self.tx.send(WorkerTask::LoadImageFile { path: p, move_to_inbox });
             }
         }
     }
+    pub fn request_stitch(&self, paths: Vec<PathBuf>, dir: StitchDir) { let _ = self.tx.send(WorkerTask::StitchImages { paths, dir }); }
+    pub fn prepare_single_copy(&self, card_id: String, path: PathBuf) { let _ = self.tx.send(WorkerTask::PrepareSingleCopy { card_id, path }); }
+    pub fn prepare_multi_copy(&self, paths: Vec<PathBuf>) { let _ = self.tx.send(WorkerTask::PrepareMultiCopy(paths)); }
+    pub fn request_ocr(&self, card_id: String, path: PathBuf) { let _ = self.tx.send(WorkerTask::OcrImage { card_id, path }); }
+    pub fn watch_markup(&self, path: PathBuf) { let _ = self.tx.send(WorkerTask::WatchMarkup(path)); }
+    pub fn recycle_files(&self, paths: Vec<PathBuf>) { if !paths.is_empty() { let _ = self.tx.send(WorkerTask::RecycleFiles(paths)); } }
+    pub fn drain_events(&self) -> Vec<WorkerEvent> { self.events.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default() }
+}
 
-    pub fn request_stitch(&self, paths: Vec<PathBuf>) {
-        let _ = self.tx.send(WorkerTask::StitchImages(paths));
-    }
+pub struct WatcherHandle { pub bridge: WorkerBridge, stop_event: HANDLE, threads: Vec<JoinHandle<()>> }
 
-    pub fn watch_markup(&self, path: PathBuf) {
-        let _ = self.tx.send(WorkerTask::WatchMarkup(path));
-    }
-
-    pub fn recycle_files(&self, paths: Vec<PathBuf>) {
-        if !paths.is_empty() {
-            let _ = self.tx.send(WorkerTask::RecycleFiles(paths));
-        }
-    }
-
-    pub fn drain_events(&self) -> Vec<WorkerEvent> {
-        self.events
-            .lock()
-            .map(|mut q| std::mem::take(&mut *q))
-            .unwrap_or_default()
+fn write_png_to_inbox(kf_w: &Arc<Mutex<HashSet<String>>>, png: &[u8]) -> Option<PathBuf> {
+    let target = next_screenshot_path(&get_inbox_dir());
+    let key = normalize_path_key(&target);
+    if let Ok(mut kf) = kf_w.lock() { kf.insert(key.clone()); }
+    if std::fs::write(&target, png).is_ok() {
+        Some(target)
+    } else {
+        if let Ok(mut kf) = kf_w.lock() { kf.remove(&key); }
+        None
     }
 }
 
-pub struct WatcherHandle {
-    pub bridge: WorkerBridge,
-    stop_event: HANDLE,
-    threads: Vec<JoinHandle<()>>,
+struct DirWatchCtx {
+    dir: PathBuf,
+    is_external: bool,
+    enabled_flag: Arc<AtomicBool>,
+    stop_event_raw: usize,
+    tx: Sender<WorkerTask>,
+    known_files: Arc<Mutex<HashSet<String>>>,
+    markup_map: Arc<Mutex<HashMap<String, (SystemTime, Instant)>>>,
+    inbox_mode: Arc<AtomicBool>,
 }
 
 impl WatcherHandle {
-    pub fn start(
-        msg_hwnd: HWND,
-        watch_pictures: bool,
-        watch_desktop: bool,
-        inbox_mode: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
+    pub fn start(msg_hwnd: HWND, watch_pictures: Arc<AtomicBool>, watch_desktop: Arc<AtomicBool>, inbox_mode: Arc<AtomicBool>) -> Self {
         let (tx, rx): (Sender<WorkerTask>, Receiver<WorkerTask>) = mpsc::channel();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let last_clip_hash = Arc::new(Mutex::new(None));
-        let known_files = Arc::new(Mutex::new(HashSet::new()));
-
-        let inbox = get_inbox_dir();
-        let pics = get_default_pictures_screenshots();
-        let desktop = get_desktop_dir();
-
-        // Seed existing files so launch does not treat old screenshots as new
-        {
-            let mut kf = known_files.lock().unwrap();
+        let (events, last_clip_hash, known_files) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(HashSet::new())));
+        let (inbox, pics, desktop) = (get_inbox_dir(), get_default_pictures_screenshots(), get_desktop_dir());
+        if let Ok(mut kf) = known_files.lock() {
             for dir in [&inbox, &pics, &desktop] {
-                if dir.exists() {
-                    if let Ok(rd) = std::fs::read_dir(dir) {
-                        for ent in rd.flatten() {
-                            let p = ent.path();
-                            if p.is_file() && is_image_path(&p) {
-                                kf.insert(normalize_path_key(&p));
-                            }
-                        }
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for p in rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && is_image_path(p)) {
+                        kf.insert(normalize_path_key(&p));
                     }
                 }
             }
         }
+        cleanup_old_stitch_temp_files();
 
         let stop_event = unsafe { CreateEventW(None, true, false, None).unwrap_or_default() };
-        let markup_map: Arc<Mutex<HashMap<String, (SystemTime, Instant)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
-        let bridge = WorkerBridge {
-            tx: tx.clone(),
-            events: events.clone(),
-            last_clip_hash,
-            known_files: known_files.clone(),
-        };
-
-        let mut threads = Vec::new();
-        let hwnd_raw = msg_hwnd.0 as isize;
-
-        // 1. Async processing worker thread (WIC + D2D + disk I/O)
-        {
-            let events_w = events.clone();
-            let kf_w = known_files.clone();
-            let mm_w = markup_map.clone();
-            threads.push(thread::spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                }
-                let post_ev = |ev: WorkerEvent| {
-                    if let Ok(mut q) = events_w.lock() {
-                        q.push(ev);
+        let markup_map: Arc<Mutex<HashMap<String, (SystemTime, Instant)>>> = Arc::new(Mutex::new(HashMap::new()));
+        let bridge = WorkerBridge { tx: tx.clone(), events: events.clone(), last_clip_hash, known_files: known_files.clone() };
+        let (hwnd_raw, kf_w, mm_w) = (msg_hwnd.0 as isize, known_files.clone(), markup_map.clone());
+        let mut threads = vec![thread::spawn(move || {
+            unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+            let post_ev = |ev: WorkerEvent| {
+                if let Ok(mut q) = events.lock() { q.push(ev); }
+                unsafe { let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_WORKER_EVENT, WPARAM(0), LPARAM(0)); }
+            };
+            let post_shot = |path, (thumb, pw, ph, ow, oh), reload| {
+                post_ev(if reload { WorkerEvent::ThumbReloaded { path, thumb, photo_w: pw, photo_h: ph, orig_w: ow, orig_h: oh } }
+                    else { WorkerEvent::NewScreenshot { path, thumb, photo_w: pw, photo_h: ph, orig_w: ow, orig_h: oh } });
+            };
+            while let Ok(task) = rx.recv() {
+                match task {
+                    WorkerTask::Shutdown => break,
+                    WorkerTask::ProcessClipboardPng(bytes) => if let Some(res) = load_thumbnail_from_bytes(&bytes) {
+                        if let Some(path) = write_png_to_inbox(&kf_w, &bytes) { post_shot(path, res, false); }
+                    },
+                    WorkerTask::ProcessClipboardDib(dib) => if let Some((png, res)) = dib_bytes_to_png_and_thumb(&dib) {
+                        if let Some(path) = write_png_to_inbox(&kf_w, &png) { post_shot(path, res, false); }
+                    },
+                    WorkerTask::LoadImageFile { path, move_to_inbox } => if let Some((path, res)) = load_external_image_with_backoff(&path, move_to_inbox, &kf_w) {
+                        post_shot(path, res, false);
+                    },
+                    WorkerTask::StitchImages { paths, dir } => if let Some((png_bytes, dib_bytes)) = stitch_images(&paths, dir, 1080, 20, 24, 12.0) {
+                        let tmp_dir = std::env::temp_dir().join("ClipLine");
+                        let _ = std::fs::create_dir_all(&tmp_dir);
+                        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                        let out = tmp_dir.join(format!("ClipLine_stitch_{ms}.png"));
+                        if std::fs::write(&out, &png_bytes).is_ok() { post_ev(WorkerEvent::StitchFinished { temp_png_path: out, png_bytes, dib_bytes }); }
+                    },
+                    WorkerTask::PrepareSingleCopy { card_id, path } => post_ev(WorkerEvent::ScreenshotCopyReady { card_id, png_bytes: std::fs::read(&path).ok(), dib_bytes: image_file_to_dib_bytes(&path), path }),
+                    WorkerTask::PrepareMultiCopy(paths) => {
+                        let (png_bytes, dib_bytes) = if paths.len() == 1 { (std::fs::read(&paths[0]).ok(), image_file_to_dib_bytes(&paths[0])) } else { (None, None) };
+                        post_ev(WorkerEvent::MultiScreenshotCopyReady { paths, png_bytes, dib_bytes });
                     }
-                    unsafe {
-                        let _ = PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_APP_WORKER_EVENT,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                    WorkerTask::OcrImage { card_id, path } => post_ev(WorkerEvent::OcrFinished { card_id, result: recognize_text_from_file(&path), path }),
+                    WorkerTask::WatchMarkup(path) => if let Ok(mt) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+                        if let Ok(mut mm) = mm_w.lock() { mm.insert(normalize_path_key(&path), (mt, Instant::now())); }
+                    },
+                    WorkerTask::ReloadMarkupThumb(path) => {
+                        thread::sleep(Duration::from_millis(120));
+                        if let Some(res) = load_thumbnail_from_file(&path) { post_shot(path, res, true); }
                     }
-                };
-
-                while let Ok(task) = rx.recv() {
-                    match task {
-                        WorkerTask::Shutdown => break,
-                        WorkerTask::ProcessClipboardPng(bytes) => {
-                            if let Some((thumb, pw, ph)) = load_thumbnail_from_bytes(&bytes) {
-                                let target = next_screenshot_path(&get_inbox_dir());
-                                if std::fs::write(&target, &bytes).is_ok() {
-                                    if let Ok(mut kf) = kf_w.lock() {
-                                        kf.insert(normalize_path_key(&target));
-                                    }
-                                    post_ev(WorkerEvent::NewScreenshot {
-                                        path: target,
-                                        thumb,
-                                        photo_w: pw,
-                                        photo_h: ph,
-                                    });
-                                }
-                            }
-                        }
-                        WorkerTask::ProcessClipboardDib(dib) => {
-                            if let Some((png_bytes, thumb, pw, ph)) = dib_bytes_to_png_and_thumb(&dib) {
-                                let target = next_screenshot_path(&get_inbox_dir());
-                                if std::fs::write(&target, &png_bytes).is_ok() {
-                                    if let Ok(mut kf) = kf_w.lock() {
-                                        kf.insert(normalize_path_key(&target));
-                                    }
-                                    post_ev(WorkerEvent::NewScreenshot {
-                                        path: target,
-                                        thumb,
-                                        photo_w: pw,
-                                        photo_h: ph,
-                                    });
-                                }
-                            }
-                        }
-                        WorkerTask::LoadImageFile { path, move_to_inbox } => {
-                            // Give screenshot writer a moment to release file lock
-                            thread::sleep(Duration::from_millis(150));
-                            if !path.exists() {
-                                continue;
-                            }
-                            let final_path = if move_to_inbox {
-                                let inbox_dir = get_inbox_dir();
-                                let fname = path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("Screenshot.png");
-                                let dest = unique_destination(&inbox_dir, fname);
-                                let moved = if std::fs::rename(&path, &dest).is_ok() {
-                                    true
-                                } else if std::fs::copy(&path, &dest).is_ok() {
-                                    let _ = std::fs::remove_file(&path);
-                                    true
-                                } else {
-                                    false
-                                };
-                                if moved {
-                                    if let Ok(mut kf) = kf_w.lock() {
-                                        kf.insert(normalize_path_key(&dest));
-                                    }
-                                    dest
-                                } else {
-                                    path
-                                }
-                            } else {
-                                path
-                            };
-
-                            if let Some((thumb, pw, ph)) = load_thumbnail_from_file(&final_path) {
-                                post_ev(WorkerEvent::NewScreenshot {
-                                    path: final_path,
-                                    thumb,
-                                    photo_w: pw,
-                                    photo_h: ph,
-                                });
-                            }
-                        }
-                        WorkerTask::StitchImages(paths) => {
-                            if let Some((png_bytes, dib_bytes)) =
-                                stitch_images_vertically(&paths, 1080, 20, 24, 12.0)
-                            {
-                                let tmp_dir = std::env::temp_dir().join("ClipLine");
-                                let _ = std::fs::create_dir_all(&tmp_dir);
-                                let ms = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_millis())
-                                    .unwrap_or(0);
-                                let out_path = tmp_dir.join(format!("ClipLine_stitch_{ms}.png"));
-                                if std::fs::write(&out_path, &png_bytes).is_ok() {
-                                    post_ev(WorkerEvent::StitchFinished {
-                                        temp_png_path: out_path,
-                                        dib_bytes,
-                                    });
-                                }
-                            }
-                        }
-                        WorkerTask::WatchMarkup(path) => {
-                            if let Ok(meta) = std::fs::metadata(&path) {
-                                if let Ok(mtime) = meta.modified() {
-                                    if let Ok(mut mm) = mm_w.lock() {
-                                        mm.insert(
-                                            normalize_path_key(&path),
-                                            (mtime, Instant::now()),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        WorkerTask::ReloadMarkupThumb(path) => {
-                            thread::sleep(Duration::from_millis(120));
-                            if let Some((thumb, pw, ph)) = load_thumbnail_from_file(&path) {
-                                post_ev(WorkerEvent::ThumbReloaded {
-                                    path,
-                                    thumb,
-                                    photo_w: pw,
-                                    photo_h: ph,
-                                });
-                            }
-                        }
-                        WorkerTask::RecycleFiles(paths) => {
-                            for p in paths {
-                                let key = normalize_path_key(&p);
-                                let _ = crate::shell_ops::send_to_recycle_bin(&p);
-                                if let Ok(mut kf) = kf_w.lock() {
-                                    kf.remove(&key);
-                                }
-                            }
-                        }
-                    }
+                    WorkerTask::RecycleFiles(paths) => for p in paths {
+                        let key = normalize_path_key(&p);
+                        let _ = send_to_recycle_bin(&p);
+                        if let Ok(mut kf) = kf_w.lock() { kf.remove(&key); }
+                    },
                 }
+            }
+            unsafe { CoUninitialize(); }
+        })];
 
-                unsafe {
-                    CoUninitialize();
-                }
-            }));
+        let always_on = Arc::new(AtomicBool::new(true));
+        for (dir, is_external, enabled_flag) in [(inbox, false, always_on), (pics, true, watch_pictures), (desktop, true, watch_desktop)] {
+            let ctx = DirWatchCtx {
+                dir, is_external, enabled_flag,
+                stop_event_raw: stop_event.0 as usize, tx: tx.clone(), known_files: known_files.clone(),
+                markup_map: markup_map.clone(), inbox_mode: inbox_mode.clone(),
+            };
+            threads.push(thread::spawn(move || watch_directory_loop(ctx)));
         }
-
-        // 2. Directory watcher threads via ReadDirectoryChangesW (0% idle CPU)
-        let mut watch_dirs: Vec<(PathBuf, bool)> = vec![(inbox.clone(), false)];
-        if watch_pictures && pics.exists() {
-            watch_dirs.push((pics, true));
-        }
-        if watch_desktop && desktop.exists() {
-            watch_dirs.push((desktop, true));
-        }
-
-        for (dir, is_external) in watch_dirs {
-            let tx_d = tx.clone();
-            let kf_d = known_files.clone();
-            let mm_d = markup_map.clone();
-            let stop_raw = stop_event.0 as isize;
-            let inbox_flag = inbox_mode.clone();
-
-            threads.push(thread::spawn(move || {
-                watch_directory_loop(
-                    dir,
-                    is_external,
-                    HANDLE(stop_raw as *mut _),
-                    tx_d,
-                    kf_d,
-                    mm_d,
-                    inbox_flag,
-                );
-            }));
-        }
-
-        Self {
-            bridge,
-            stop_event,
-            threads,
-        }
+        Self { bridge, stop_event, threads }
     }
 
     pub fn shutdown(&mut self) {
         let _ = self.bridge.tx.send(WorkerTask::Shutdown);
         unsafe {
-            if !self.stop_event.is_invalid() {
-                let _ = SetEvent(self.stop_event);
-            }
+            if !self.stop_event.is_invalid() { let _ = SetEvent(self.stop_event); }
         }
-        for th in self.threads.drain(..) {
-            let _ = th.join();
-        }
+        for th in self.threads.drain(..) { let _ = th.join(); }
         unsafe {
             if !self.stop_event.is_invalid() {
                 let _ = CloseHandle(self.stop_event);
@@ -415,164 +220,113 @@ impl WatcherHandle {
     }
 }
 
-impl Drop for WatcherHandle {
-    fn drop(&mut self) {
-        self.shutdown();
+impl Drop for WatcherHandle { fn drop(&mut self) { self.shutdown(); } }
+
+fn load_external_image_with_backoff(path: &Path, move_to_inbox: bool, kf_w: &Arc<Mutex<HashSet<String>>>) -> Option<(PathBuf, ThumbLoadResult)> {
+    let mut loaded = None;
+    for wait_ms in [50u64, 100, 200, 400] {
+        thread::sleep(Duration::from_millis(wait_ms));
+        if path.exists() {
+            if let Some(res) = load_thumbnail_from_file(path) { loaded = Some(res); break; }
+        }
+    }
+    let thumb_res = loaded?;
+    let final_path = if move_to_inbox {
+        let dest = unique_destination(&get_inbox_dir(), path.file_name().and_then(|n| n.to_str()).unwrap_or("Screenshot.png"));
+        let key = normalize_path_key(&dest);
+        if let Ok(mut kf) = kf_w.lock() { kf.insert(key.clone()); }
+        if std::fs::rename(path, &dest).is_ok() || (std::fs::copy(path, &dest).is_ok() && std::fs::remove_file(path).is_ok()) {
+            dest
+        } else {
+            if let Ok(mut kf) = kf_w.lock() { kf.remove(&key); }
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+    Some((final_path, thumb_res))
+}
+
+fn cleanup_old_stitch_temp_files() {
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir().join("ClipLine")) else { return };
+    let now = SystemTime::now();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ClipLine_stitch_"))
+            && ent.metadata().and_then(|m| m.modified()).is_ok_and(|mt| now.duration_since(mt).unwrap_or_default().as_secs() > 3600)
+        {
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }
 
 fn next_screenshot_path(inbox: &Path) -> PathBuf {
-    let ts = format_local_timestamp();
+    let st = unsafe { GetLocalTime() };
+    let ts = format!("{:04}-{:02}-{:02}_{:02}{:02}{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     let mut target = inbox.join(format!("Screenshot_{ts}.png"));
     let mut counter = 1usize;
-    while target.exists() {
-        target = inbox.join(format!("Screenshot_{ts}_{counter}.png"));
-        counter += 1;
-    }
+    while target.exists() { target = inbox.join(format!("Screenshot_{ts}_{counter}.png")); counter += 1; }
     target
 }
 
-fn format_local_timestamp() -> String {
-    use windows::Win32::System::SystemInformation::GetLocalTime;
-    let st = unsafe { GetLocalTime() };
-    format!(
-        "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-    )
-}
-
-fn watch_directory_loop(
-    dir: PathBuf,
-    is_external: bool,
-    stop_event: HANDLE,
-    tx: Sender<WorkerTask>,
-    known_files: Arc<Mutex<HashSet<String>>>,
-    markup_map: Arc<Mutex<HashMap<String, (SystemTime, Instant)>>>,
-    inbox_mode: Arc<std::sync::atomic::AtomicBool>,
-) {
-    let wide: Vec<u16> = strip_unc_prefix(&dir)
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
+fn watch_directory_loop(c: DirWatchCtx) {
+    if !c.dir.exists() { return; }
+    let wide: Vec<u16> = strip_unc_prefix(&c.dir).to_string_lossy().encode_utf16().chain([0]).collect();
     unsafe {
-        let Ok(dir_handle) = CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            FILE_LIST_DIRECTORY.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-            None,
-        ) else {
-            return;
-        };
-
-        let Ok(io_event) = CreateEventW(None, false, false, None) else {
-            let _ = CloseHandle(dir_handle);
-            return;
-        };
-
-        let mut buf = vec![0u8; 16384];
+        let Ok(dir_handle) = CreateFileW(PCWSTR(wide.as_ptr()), FILE_LIST_DIRECTORY.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, None) else { return };
+        let Ok(io_event) = CreateEventW(None, false, false, None) else { let _ = CloseHandle(dir_handle); return; };
+        let mut buf = vec![0u32; 4096];
         loop {
-            let mut overlapped = OVERLAPPED {
-                hEvent: io_event,
-                ..Default::default()
-            };
+            let mut ov = OVERLAPPED { hEvent: io_event, ..Default::default() };
             let mut bytes_ret = 0u32;
-            let ok = ReadDirectoryChangesW(
-                dir_handle,
-                buf.as_mut_ptr() as *mut _,
-                buf.len() as u32,
-                false,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
-                Some(&mut bytes_ret),
-                Some(&mut overlapped),
-                None,
-            );
-            if ok.is_err() {
+            if ReadDirectoryChangesW(dir_handle, buf.as_mut_ptr() as *mut _, (buf.len() * 4) as u32, false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE, Some(&mut bytes_ret), Some(&mut ov), None).is_err() {
                 break;
             }
-
-            let wait_handles = [stop_event, io_event];
-            let wait_res = WaitForMultipleObjects(&wait_handles, false, u32::MAX);
-            if wait_res == WAIT_OBJECT_0 {
+            if WaitForMultipleObjects(&[HANDLE(c.stop_event_raw as *mut _), io_event], false, u32::MAX).0 != WAIT_OBJECT_0.0 + 1 {
+                // Cancel pending IRP and wait synchronously so the kernel never writes into popped stack `ov`
+                let _ = CancelIoEx(dir_handle, Some(&ov));
+                let mut dummy = 0u32;
+                let _ = GetOverlappedResult(dir_handle, &ov, &mut dummy, true);
                 break;
             }
-            if wait_res.0 != WAIT_OBJECT_0.0 + 1 {
-                break;
-            }
-
             let mut transferred = 0u32;
-            if GetOverlappedResult(dir_handle, &overlapped, &mut transferred, false).is_err() {
-                break;
-            }
-            if transferred == 0 {
-                continue;
-            }
-
-            let mut offset = 0usize;
-            while offset < transferred as usize {
-                let info = &*(buf.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION);
-                let name_len = (info.FileNameLength as usize) / 2;
-                let name_slice = std::slice::from_raw_parts(info.FileName.as_ptr(), name_len);
-                let filename = String::from_utf16_lossy(name_slice);
-                let full_path = dir.join(&filename);
-
+            if GetOverlappedResult(dir_handle, &ov, &mut transferred, false).is_err() || transferred == 0 { continue; }
+            let raw = std::slice::from_raw_parts(buf.as_ptr() as *const u8, transferred as usize);
+            let mut off = 0usize;
+            while off + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= raw.len() {
+                let info = &*(raw.as_ptr().add(off) as *const FILE_NOTIFY_INFORMATION);
+                let name_off = off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+                let name_bytes = info.FileNameLength as usize;
+                if name_off + name_bytes > raw.len() { break; }
+                let full_path = c.dir.join(String::from_utf16_lossy(std::slice::from_raw_parts(info.FileName.as_ptr(), name_bytes / 2)));
                 if is_image_path(&full_path) {
                     let key = normalize_path_key(&full_path);
-
-                    // Check markup refresh on modify
-                    if info.Action == FILE_ACTION_MODIFIED || info.Action == FILE_ACTION_RENAMED_NEW_NAME {
+                    if matches!(info.Action, FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME) {
                         let mut reload = false;
-                        if let Ok(mut mm) = markup_map.lock() {
-                            // Prune expired markup watches (>15 min) so map never grows unbounded
-                            let now_inst = Instant::now();
-                            mm.retain(|_, (_, started)| now_inst.duration_since(*started).as_secs() < 900);
-                            if let Some((prev_mtime, _)) = mm.get_mut(&key) {
-                                if let Ok(meta) = std::fs::metadata(&full_path) {
-                                    if let Ok(curr_mtime) = meta.modified() {
-                                        if curr_mtime > *prev_mtime {
-                                            *prev_mtime = curr_mtime;
-                                            reload = true;
-                                        }
-                                    }
+                        if let Ok(mut mm) = c.markup_map.lock() {
+                            let now_i = Instant::now();
+                            mm.retain(|_, (_, st)| now_i.duration_since(*st).as_secs() < 900);
+                            if let Some((prev, _)) = mm.get_mut(&key) {
+                                if let Ok(mt) = std::fs::metadata(&full_path).and_then(|m| m.modified()) {
+                                    if mt > *prev { *prev = mt; reload = true; }
                                 }
                             }
                         }
-                        if reload {
-                            let _ = tx.send(WorkerTask::ReloadMarkupThumb(full_path.clone()));
-                        }
+                        if reload { let _ = c.tx.send(WorkerTask::ReloadMarkupThumb(full_path.clone())); }
                     }
-
-                    // Check newly added image
-                    if matches!(
-                        info.Action,
-                        FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME
-                    ) {
-                        let is_new = known_files
-                            .lock()
-                            .map(|mut kf| kf.insert(key))
-                            .unwrap_or(false);
-                        if is_new {
-                            let move_flag = is_external
-                                && inbox_mode.load(std::sync::atomic::Ordering::Relaxed);
-                            let _ = tx.send(WorkerTask::LoadImageFile {
-                                path: full_path,
-                                move_to_inbox: move_flag,
-                            });
-                        }
+                    if c.enabled_flag.load(Ordering::Relaxed)
+                        && matches!(info.Action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME)
+                        && c.known_files.lock().is_ok_and(|mut kf| kf.insert(key))
+                    {
+                        let _ = c.tx.send(WorkerTask::LoadImageFile { path: full_path, move_to_inbox: c.is_external && c.inbox_mode.load(Ordering::Relaxed) });
                     }
                 }
-
-                if info.NextEntryOffset == 0 {
-                    break;
-                }
-                offset += info.NextEntryOffset as usize;
+                if info.NextEntryOffset == 0 { break; }
+                let next = off.saturating_add(info.NextEntryOffset as usize);
+                if next <= off { break; }
+                off = next;
             }
         }
-
         let _ = CloseHandle(io_event);
         let _ = CloseHandle(dir_handle);
     }
@@ -583,20 +337,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_recycle_files_removes_temp_file_before_shutdown() {
-        let dir = std::env::temp_dir().join(format!("clipline_worker_recycle_test_{}", std::process::id()));
+    fn worker_recycle_files_and_clean_overlapped_shutdown() {
+        let dir = std::env::temp_dir().join(format!("clipline_wkr_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("worker_shot.png");
         std::fs::write(&file, b"dummy").unwrap();
-        assert!(file.exists());
 
-        let inbox_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut watcher = WatcherHandle::start(HWND::default(), false, false, inbox_flag);
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut watcher = WatcherHandle::start(HWND::default(), flag.clone(), flag.clone(), flag);
         watcher.bridge.recycle_files(vec![file.clone()]);
         watcher.shutdown();
 
-        assert!(!file.exists(), "worker thread must recycle queued file before shutdown");
+        assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

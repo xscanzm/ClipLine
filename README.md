@@ -1,57 +1,56 @@
-# ClipLine (桌贴) v2.0.0 — Rust Native Edition
+# ClipLine (桌贴) v3.0.0 — Rust Native Edition
 
 > 📌 **把截图、剪贴文本与彩色便签优雅挂在屏幕顶部，随时随地记一笔、贴上桌面或随取随用。**
 >
 > **开发者 / 作者**：周一（微信 & 小红书：**xscanzm**）  
 > **灵感来源**：macOS 开源热门项目 [alejandrobujan/tendedero](https://github.com/alejandrobujan/tendedero)
 >
-> **ClipLine（桌贴）v2.0.0** 使用 **Rust + Win32 + Direct2D + DirectWrite + WIC + OLE** 全面原生重构，单文件免安装、无需任何运行库，带来百倍级体积压缩与极速零干扰体验。
+> **ClipLine（桌贴）v3.0.0** 基于 **Rust + Win32 + Direct2D + DirectWrite + WIC + Windows Runtime OCR + OLE** 原生构建，单文件免安装、零外部运行库依赖；在补齐深浅主题、即时搜索、离线 OCR、Quick Look 预览与 5 秒撤销的同时，将 19 个模块精简合并为 **17 个高内聚模块**，生产代码行数较重构前砍掉 **50.4%**（`12,776 → 6,335` 行）。
 
 ---
 
-## ⚡ 原生版实测对比（v1.1.0 Python/PyQt6 → v2.0.0 Rust 原生）
+## ⚡ v3.0.0 实测指标
 
-| 指标 | v1.1.0 (Python + PyQt6) | v2.0.0 (Rust + Win32/D2D) | 实测提升 |
-| :--- | :--- | :--- | :--- |
-| **分发体积** | 178.34 MB（445 个文件） | **0.58 MB（596.0 KB 单文件 `ClipLine.exe`）** | **缩小 306×** |
-| **内存占用** | 空闲 41.18 MB 私有 / 62.80 MB 工作集；满载 82.18 MB 私有 / 120.77 MB 工作集 | **待机 2.00 MB 私有 / 9.96 MB 工作集**；展开后 **12.71 MB 私有 / 28.61 MB 工作集** | **待机私有缩小 20.6×，满载/展开对比缩小 6.5×～41×** |
-| **启动与响应** | 119.6 ms 模块导入；首帧软渲染 517.6 ms；5 张 1080p 拼长图 251.0 ms | **29.3 ms** 进程启动壁钟；满载渲染 **13.76 ms/帧**（无首帧卡顿）；拼长图 **188.5 ms** | **首帧响应提速 25×+** |
-| **待机功耗** | 60Hz 动画 + 7–16s 后台吹风重绘 + 30Hz 鼠标轮询 + 180ms 剪贴板轮询 + 1.5s 扫盘 | **0% CPU**（`WM_CLIPBOARDUPDATE` + `ReadDirectoryChangesW` + 收起停定时器 + `GetLastInputInfo` 自适应） | **后台唤醒趋近于 0** |
+| 指标 | 实测结果 | 说明 |
+| :--- | :--- | :--- |
+| **单文件体积** | **783.5 KB（`802,304` 字节 `dist\ClipLine.exe`）** | 静态链接 CRT，集成全套 v3.0 能力，对比早期 Python/PyQt6 方案（178.34 MB）缩小约 **227×** |
+| **代码精简度** | **17 个模块 · 6,335 行生产代码**（总 7,033 行，含 698 行测试） | 较 git `HEAD`（19 文件 · 12,776 行生产代码 / 437,749 B）行数减少 **50.4%**、字符字节缩减 **14.2%** |
+| **Release 性能 (`BENCH_V3`)** | 1080p 2× 超采样缩略图 **21.03 ms** · 面板整帧渲染 **17.48 ms**（最短 **12.60 ms**）· 5 张 1080p 拼长图 **242.54 ms** | 纯软件 Direct2D 渲染（`D2D1_RENDER_TARGET_TYPE_SOFTWARE`）与 4 层高斯软阴影 |
+| **内存与待机设计** | 收起立即释放渲染画布（`release_surface`）与停止动画定时器 | 基于 `WM_CLIPBOARDUPDATE`、`ReadDirectoryChangesW` 与 `GetLastInputInfo` 事件驱动，待机零轮询 |
 
 ---
 
-## 🌟 核心特性
+## 🌟 v3.0.0 核心特性
 
-- **看不见，却随时够得着**：
-  - 平时静静藏在屏幕顶端之外，不占任何任务栏与桌面空间。
-  - 将鼠标指针移到屏幕最顶端停留 0.25 秒，桌贴轻柔滑下；移开指针 0.45 秒平滑收起并释放画布缓冲。
-  - 新截图拍下时自动滑下展示 3.5 秒后收回；新复制文本收录时，屏幕顶部居中轻滑出迷你胶囊提示（`已收录 · 内容预览`）配合轻提示音，1.5 秒自动收回，点击或悬停可直接拉出完整桌贴；全局快捷键 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>T</kbd> 随时钉住显示或收起。
+- **浅色 / 深色双主题与纸张物理质感**：
+  - 托盘支持 `跟随系统`、`浅色`、`深色` 三档切换，自动监听 Windows 系统主题（`WM_SETTINGCHANGE`）；3-pass 柔光阴影、抛物线晾衣绳、内裁剪（inner-clip）纸张折角、随机倾角与微风摆动物理。
+  - **看不见却随时够得着**：鼠标悬停屏幕最顶端 0.25s 柔顺滑出，移开 0.45s 自动收回；全局快捷键 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>T</kbd> 随时展开/收起；全屏游戏或视频场景自动免打扰。
 
-- **手写便签 & 贴桌面便利贴（永不过期 · 支持待办打勾）**：
-  - **顶部多卡 + 秒记快捷键**：点击左上角 `+ 便签` 或随时按下 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>N</kbd>，原地弹出柔和纸张编辑窗（4 种纸色可选），原生完美支持中文输入法与 `Ctrl+Z`，独立保存在 `%LOCALAPPDATA%\ClipLine\notes.json`，**不参与自动清除、也不受「清空截图与剪贴历史」影响**。
-  - **待办打勾清单**：编辑器工具栏点击 `+ 待办` 或按 <kbd>Ctrl</kbd> + <kbd>L</kbd>（或 <kbd>Ctrl</kbd> + <kbd>Enter</kbd>）切换/新增 `☐` 待办行，回车自动延续待办；在顶部卡片上与桌面便利贴里都支持**直接单击勾选/取消**。
-  - **一键贴到桌面 & 收回顶部**：编辑窗右上角点击「贴桌面」（或卡片顶部图钉按钮），即刻化为可自由拖动、调大小、可选置顶的桌面便利贴（重启自动记忆位置）；用完一键「收回」重新收上顶部，桌面瞬时恢复整洁。
+- **手写便签 & 贴桌面便利贴（`notes.json` 独立保存 · 永不过期）**：
+  - 点击 `+ 便签` 或按 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>N</kbd> 原地弹出 D2D 自绘编辑窗（4 种纸色可选），原生完美支持中文输入法与 `Ctrl+Z`。
+  - **待办清单**：工具栏 `+ 待办` 或 <kbd>Ctrl</kbd> + <kbd>L</kbd> / <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 一键转换 `☐` 待办行，回车自动延续；卡片与浮窗均可单击打勾。
+  - **贴桌面 & 卷起透明度**：一键 **「贴桌面」** 变为可缩放、可选置顶的桌面便利贴；**双击标题栏**折叠/展开窗口，**<kbd>Ctrl</kbd> + 滚轮**无级调节不透明度（90–255），用完一键收回顶部。
 
-- **图文混排 · 剪贴文本卡片（智能动态编排 · 10 条/张 · 最多 2 张）**：
-  - **动态灵动定位**：从左到右按「手写便签 → 截图相框 → 剪贴文本」自然排列，长期便签永远不被新截图挤出第一屏。
-  - **自适应变长**：1～5 条保持紧凑高度（144px），6～10 条自动平滑拉长（最高 254px，10 条一览无余），超过 10 条自动向右展开第 2 张天空蓝卡片（最多保留 20 条，自动去重置顶）。
-  - **截图容量控制与收纳箱同步**：绳上最多保留最近 10 张截图；在软件内删除、清空或超出容量自动顶出时，收纳箱内对应文件同步移入 Windows 回收站，不留残留。
-  - **自动清除历史（默认 48 小时 · 使用顺延）**：支持在托盘菜单中选择 `24 小时`、`48 小时（默认）`、`7 天`、`自定义` 或 `不自动清除`；期间凡被复制或拖出使用的截图与剪贴文本都会自动从使用时刻起顺延计时（手写便签永不过期）。
-  - **剪贴文本多选合并 & 固定为便签**：支持 <kbd>Ctrl</kbd> / <kbd>Shift</kbd> 点选或右上角 `☑ 多选` 合并复制；右键任意剪贴条目可一键 **「固定为便签」** 转为可编辑长期便签。
-  - **截图多选批量复制 & 拼长图**：按 <kbd>Ctrl</kbd>/<kbd>Shift</kbd> 或点击截图右上角 `⭕` 多选，底部浮现 `[ 📋 批量复制 ]` 与 `[ 🖼️ 拼长图 ]`。
-  - **单击秒复制 & 链接直达**：单击任意剪贴行、截图或便签复制按钮立刻写入剪贴板；网址自动蓝字高亮，双击直接用默认浏览器打开。
+- **截图全能处理（贴桌面 · Quick Look · 离线 OCR · 纵/横拼长图）**：
+  - **离线 OCR 识字**：右键截图或于预览窗点击 `OCR`，调用 Windows 内置 WinRT `OcrEngine` 离线提取文字并写入剪贴板（结果缓存持久化）。
+  - **Quick Look 大图预览 & 桌面贴图**：中键点击截图（或点右下角预览图标）秒开无边框高清大图，支持直接复制、OCR、贴桌面（贴桌面截图支持 <kbd>Alt</kbd> + 滚轮调透明度与 `1:1` 还原）、唤起画图标注或转存桌面。
+  - **多选与拼长图**：按住 <kbd>Ctrl</kbd> / <kbd>Shift</kbd> 或右上角选框按序多选截图，底部浮现悬浮操作胶囊，支持批量复制、**竖拼（`竖拼`）**与**横拼（`横拼`）**长图。
 
-- **灵动的物理与原生质感**：
-  - 随机倾角（-2.2° ~ +2.2°）、阻尼弹簧摆动、展开态自然微风摇曳、取下重力掉落动画、内存实时合成清脆音效（`tink` / `pop` / 系统回收站音效）。
-  - `WS_EX_NOACTIVATE` 无焦点点击不抢输入法与当前窗口焦点；空白区 `WM_NCHITTEST` 透明穿透；多显示器与 Per-Monitor DPI v2 自适应；全屏游戏/视频自动免打扰。
-  - 完整保留 `%LOCALAPPDATA%\ClipLine\settings.json` 与 `Screenshots` 目录结构，与历史版本无缝兼容。
+- **全局即时搜索（<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F</kbd>）与高效文本流**：
+  - 顶部悬浮搜索栏完美支持中文输入法实时过滤，配合 `全部 / 便签 / 截图 / 剪贴 / 链接` 五类过滤胶囊，按 <kbd>Enter</kbd> 直接复制首条匹配。
+  - **智能剪贴卡片**：每张 10 条、最多 2 张（20 条可见，60 条存储上限）；支持星标置顶（`★`）防自动清除、`#RGB/#RRGGBB/rgb()` 颜色色块自动预览、URL 蓝字高亮双击打开、多选合并复制及「固定为便签」。
+  - **隐私防护**：自动识别剪贴板隐私标志，跳过密码管理器拷贝内容。
+
+- **双向拖拽 & 5 秒后悔药撤销**：
+  - **双向拖拽**：支持从挂绳向外拖拽单张/多张已选截图文件或文本到任意桌面应用（OLE `IDropSource`/`IDataObject`）；也支持直接将本地图片文件或文本拖入桌贴收录（`IDropTarget`）。
+  - **5 秒撤销胶囊**：误删截图、便签、单条文本或清空历史后，顶部滑出 **5 秒撤销 Toast**（<kbd>Ctrl</kbd> + <kbd>Z</kbd> 或点击 `撤销` 立即还原），超时后再异步移入 Windows 回收站。
+  - 完整兼容现有 `%LOCALAPPDATA%\ClipLine\settings.json`、`notes.json` 与 `Screenshots` 目录。
 
 ---
 
 ## 🚀 快速使用与构建
 
 ### 方式一：直接运行单文件可执行程序（零依赖）
-直接运行编译产物（无需安装 Python 或任何运行库）：
 ```powershell
 dist\ClipLine.exe
 ```
@@ -62,46 +61,47 @@ dist\ClipLine.exe
 # 运行单元测试
 cargo test
 
-# 运行静态检查
-cargo clippy --all-targets
+# 运行 Release 性能基准与视觉预览图生成（输出 4 张 PNG 至系统临时目录）
+cargo test --release -- --ignored --nocapture
 
-# 编译极小单文件 Release（输出位于 target\release\ClipLine.exe）
+# 静态检查（零警告要求）
+cargo clippy --all-targets -- -D warnings
+
+# 编译零依赖单文件 Release
 cargo build --release
 ```
 
 ---
 
-## 🛠️ 项目结构
+## 🛠️ 项目结构（17 个核心模块）
 
 ```text
 ClipLine/
 ├── .cargo/config.toml        # 静态链接 CRT（+crt-static），生成零依赖单文件 exe
-├── Cargo.toml                # 工程配置与精简 Win32/D2D/DWrite/WIC/OLE 特性声明
-├── build.rs                  # 嵌入图标、版本信息与 Per-Monitor v2 清单
+├── Cargo.toml                # v3.0.0 工程配置与 Win32/D2D/DWrite/WIC/WinRT/OLE 特性声明
+├── build.rs                  # 嵌入应用图标、版本信息与 Per-Monitor DPI v2 清单
 ├── resources/
 │   ├── app.manifest          # Windows High-DPI v2 & Common-Controls 清单
 │   ├── icon.ico              # 应用与托盘多尺寸图标
 │   └── icon.png              # 高清图标源文件
 └── src/
-    ├── main.rs               # 单实例互斥锁、Panic 日志、Per-Monitor DPI v2 与 OLE 初始化
-    ├── app.rs                # 托盘图标与右键菜单、全局热键、剪贴板事件分发
-    ├── config.rs             # settings.json 原子读写与开机自启注册表管理
-    ├── dialog.rs             # 原生 High-DPI 自定义自动清除时长弹窗
-    ├── memo.rs               # 手写便签数据模型、4 套纸张配色、待办清单解析与 notes.json 读写
-    ├── memo_win.rs           # 原生无边框纸张编辑浮窗与可贴桌面便利贴窗口（支持中文输入法）
-    ├── model.rs              # 卡片与剪贴文本数据模型、尺寸计算、弹簧/掉落物理模拟
-    ├── state.rs              # 挂绳状态机、去重/容量限制、便签与剪贴历史持久化
-    ├── layout.rs             # 抛物线坐标、O(N) 卡片布局与精确命中测试
-    ├── renderer.rs           # Direct2D / DirectWrite / WIC 分层透明窗口自绘引擎
-    ├── icons.rs              # Direct2D 极细线性矢量图标库（复制/拼图/勾选/叉号）
-    ├── toast.rs              # 复制收录顶部迷你胶囊轻提示窗口与交互
-    ├── panel.rs              # 无焦点顶层穿透窗、自适应边缘滑入/滑出、交互与右键菜单
-    ├── imaging.rs            # WIC 缩略图、剪贴板 DIB/PNG 互转与 D2D 后台拼长图
-    ├── clipboard.rs          # 原生剪贴板多格式读取与批量文件流/位图写入
-    ├── drag_drop.rs          # OLE IDropSource / IDataObject 跨应用拖出文件与文本
-    ├── watcher.rs            # ReadDirectoryChangesW 目录监听与后台异步处理线程
-    ├── shell_ops.rs          # 回收站、画图标注唤起、资源管理器定位与全屏检测
-    └── sound.rs              # 内存正弦波合成音效与非阻塞播放
+    ├── main.rs               # 单实例互斥锁、Panic 日志、DPI v2 与 OLE 初始化
+    ├── app.rs                # 统一 Action/DirtyFlags/SideEffect 状态机、托盘菜单与全局热键
+    ├── panel.rs              # 无焦点顶层穿透主面板、边缘滑入滑出、物理与上下文菜单交互
+    ├── float_win.rs          # 统一浮窗引擎（桌面便签/贴桌面截图/Quick Look 预览/即时搜索栏）
+    ├── toast.rs              # 顶部收纳反馈与 5 秒可点击撤销 Toast 悬浮胶囊
+    ├── render.rs             # Direct2D 主画布渲染、3-pass 阴影与卡片视觉组装
+    ├── draw.rs               # Direct2D/DirectWrite 绘图基元、纸张折角裁剪与声明式矢量图标表
+    ├── layout.rs             # 抛物线晾衣绳坐标、动态高度布局与精确命中测试
+    ├── state.rs              # 挂绳卡片状态机、过滤搜索、有序多选、撤销栈与定时清理
+    ├── model.rs              # 主题色板（浅色/深色）、色值与待办解析、弹簧/掉落物理参数
+    ├── imaging.rs            # WIC 2× 超采样缩略图、DIB 互转、纵/横拼长图与离线 WinRT OCR
+    ├── transfer.rs           # 多格式剪贴板读写（含隐私过滤）、OLE 双向拖放（拖出/拖入）
+    ├── watcher.rs            # ReadDirectoryChangesW 目录监听、画图标注追踪与异步工作线程
+    ├── storage.rs            # settings.json / notes.json 原子容错读写与开机自启注册表管理
+    ├── sys.rs                # STA 后台异步回收站、Explorer 定位、全屏检测与内存波形音效合成
+    ├── win.rs                # Win32/D2D 公共封装（MenuBuilder、分层画布、DWM 外观、自定义时长弹窗）
+    └── i18n.rs               # 中/英双语文本与相对时间格式化
 ```
 
 ---
