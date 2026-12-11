@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetMessageW, KillTimer, LoadIconW, PostQuitMessage, RegisterWindowMessageW, SetTimer,
     TranslateMessage, HICON, IDC_ARROW, IDI_APPLICATION, MB_ICONINFORMATION, MB_OK, MSG, WM_APP,
-    WM_CLIPBOARDUPDATE, WM_CONTEXTMENU, WM_CREATE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CONTEXTMENU, WM_CREATE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
 };
 
@@ -43,6 +43,8 @@ pub const HOTKEY_SEARCH: i32 = 1005;
 pub const HOTKEY_UNDO_SEL: i32 = 1006;
 
 pub const WM_APP_ACTIVATE: u32 = WM_APP + 2;
+pub const WM_APP_OPEN_MENU: u32 = WM_APP + 3;
+pub const WM_APP_QUIT: u32 = WM_APP + 4;
 pub const ID_TIMER_AUTO_CLEAR: usize = 2001;
 pub const ID_TIMER_RETRY_QUEUE: usize = 2002;
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -105,6 +107,12 @@ pub enum Action {
     ToggleOrOpenSearch, SetSearchQuery(String), SetFilter(CardFilter), CopyFirstSearchMatch, SavePinnedShotsState,
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct LaunchOpts {
+    pub no_tray: bool,
+    pub managed_by_hub: bool,
+}
+
 pub struct AppCore {
     pub config: Config,
     pub inbox_mode_flag: Arc<AtomicBool>, pub watch_pictures_flag: Arc<AtomicBool>, pub watch_desktop_flag: Arc<AtomicBool>,
@@ -113,6 +121,7 @@ pub struct AppCore {
     pub worker: Option<WorkerBridge>, pub watcher: Option<WatcherHandle>,
     pub drop_queue: Arc<Mutex<Vec<DropPayload>>>, pub memo_wins: FloatWinManager,
     pub pending_clip: AtomicBool, pub pending_worker: AtomicBool, pub quitting: bool, pub system_dark: bool,
+    pub no_tray: bool, pub managed_by_hub: bool,
 }
 
 impl AppCore {
@@ -373,7 +382,7 @@ pub fn run_action(core_cell: &RefCell<AppCore>, action: Action) {
     for eff in effects { eff.run(core_cell); }
 }
 
-pub fn run_application() -> windows::core::Result<()> {
+pub fn run_application(opts: LaunchOpts) -> windows::core::Result<()> {
     let config = Config::load_default();
     let (inbox_flag, pics_flag, desk_flag) = (Arc::new(AtomicBool::new(config.data.inbox_mode)), Arc::new(AtomicBool::new(config.data.watch_pictures)), Arc::new(AtomicBool::new(config.data.watch_desktop)));
     let mut state = LineState::new(config.data.max_screenshots);
@@ -386,6 +395,7 @@ pub fn run_application() -> windows::core::Result<()> {
         msg_hwnd: HWND::default(), tray_icon: HICON::default(), last_self_seq: transfer::current_sequence_number(),
         worker: None, watcher: None, drop_queue: Arc::new(Mutex::new(Vec::new())), memo_wins: FloatWinManager::default(),
         pending_clip: AtomicBool::new(false), pending_worker: AtomicBool::new(false), quitting: false, system_dark: system_uses_dark_theme(),
+        no_tray: opts.no_tray, managed_by_hub: opts.managed_by_hub,
     })));
     struct CoreCleanup(*mut RefCell<AppCore>);
     impl Drop for CoreCleanup { fn drop(&mut self) { if !self.0.is_null() { unsafe { drop(Box::from_raw(self.0)); } } } }
@@ -418,7 +428,9 @@ pub fn run_application() -> windows::core::Result<()> {
             SetTimer(msg_hwnd, ID_TIMER_AUTO_CLEAR, 5 * 60 * 1000, None);
             if core.state.live_count() > 0 { SetTimer(panel_hwnd, ID_TIMER_STARTUP_PEEK, 600, None); }
         }
-        add_tray_icon(msg_hwnd, tray_icon);
+        if !opts.no_tray {
+            add_tray_icon(msg_hwnd, tray_icon);
+        }
         float_win::restore_pinned_desktop_windows(&*core_ptr, pinned_shots);
 
         let mut msg = MSG::default();
@@ -511,10 +523,11 @@ fn mut_core(cell: &RefCell<AppCore>, f: impl FnOnce(&mut AppCore)) { if let Ok(m
 fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
     #[derive(Clone, Copy)] enum BoolFlag { Inbox, WatchClip, WatchPics, WatchDesk, Sound }
     enum TrayAct { NewMemo, Toggle, Search, ClearAll, Startup, ToggleBool(BoolFlag), ClearHours(u32), CustomClear, Theme(ThemeMode), Lang(&'static str), OpenInbox, CopyContact, About, Quit }
-    let Ok((is_zh, rev, has_items, startup, inbox, w_clip, w_pics, w_desk, sound, clear_h, theme)) = core_cell.try_borrow().map(|c| (
+    let Ok((is_zh, rev, has_items, startup, inbox, w_clip, w_pics, w_desk, sound, clear_h, theme, no_tray, managed_by_hub)) = core_cell.try_borrow().map(|c| (
         c.config.is_zh(), c.panel.is_revealed, c.state.live_history_count() > 0, c.config.is_launch_at_login(),
         c.config.data.inbox_mode, c.config.data.watch_clipboard, c.config.data.watch_pictures,
         c.config.data.watch_desktop, c.config.data.sound_on, c.config.data.auto_clear_hours, c.config.data.theme,
+        c.no_tray, c.managed_by_hub,
     )) else { return };
 
     let clear_lbl = format_auto_clear_label(clear_h, is_zh);
@@ -535,13 +548,18 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
 
     let mut pt = POINT::default();
     unsafe { let _ = GetCursorPos(&mut pt); }
-    let chosen = MenuBuilder::new()
+    let mut menu = MenuBuilder::new()
         .disabled("ClipLine (桌贴) v3.0").sep()
         .item(if rev { t(is_zh, "隐藏桌贴\tCtrl+Alt+T", "Hide line\tCtrl+Alt+T") } else { t(is_zh, "显示桌贴\tCtrl+Alt+T", "Show line\tCtrl+Alt+T") }, TrayAct::Toggle)
         .item(t(is_zh, "新建便签\tCtrl+Alt+N", "New sticky note\tCtrl+Alt+N"), TrayAct::NewMemo)
         .item(t(is_zh, "全局搜索\tCtrl+Alt+F", "Quick search\tCtrl+Alt+F"), TrayAct::Search)
-        .enabled_if(t(is_zh, "清空截图与剪贴历史", "Clear shots & clipboard history"), has_items, TrayAct::ClearAll).sep()
-        .checked(t(is_zh, "开机自动启动", "Open at login"), startup, TrayAct::Startup)
+        .enabled_if(t(is_zh, "清空截图与剪贴历史", "Clear shots & clipboard history"), has_items, TrayAct::ClearAll).sep();
+    menu = if managed_by_hub {
+        menu.disabled(t(is_zh, "开机自动启动（由总控管理）", "Open at login (Managed by Hub)"))
+    } else {
+        menu.checked(t(is_zh, "开机自动启动", "Open at login"), startup, TrayAct::Startup)
+    };
+    let chosen = menu
         .checked(t(is_zh, "接管系统截图 (保存并跳过桌面)", "Handle screenshots"), inbox, TrayAct::ToggleBool(BoolFlag::Inbox))
         .checked(t(is_zh, "自动收录剪贴板 (截图与文本)", "Watch clipboard"), w_clip, TrayAct::ToggleBool(BoolFlag::WatchClip))
         .checked(t(is_zh, "监听系统截图目录 (Pictures)", "Watch Pictures\\Screenshots"), w_pics, TrayAct::ToggleBool(BoolFlag::WatchPics))
@@ -562,7 +580,7 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
         Some(TrayAct::Toggle) => mut_core(core_cell, toggle_panel),
         Some(TrayAct::Search) => { mut_core(core_cell, |c| reveal_panel(c, true, 0.0)); float_win::open_search_window(core_cell); }
         Some(TrayAct::ClearAll) => run_action(core_cell, Action::ClearAllHistory),
-        Some(TrayAct::Startup) => mut_core(core_cell, |c| { let v = !c.config.is_launch_at_login(); c.config.set_launch_at_login(v); }),
+        Some(TrayAct::Startup) => if !managed_by_hub { mut_core(core_cell, |c| { let v = !c.config.is_launch_at_login(); c.config.set_launch_at_login(v); }); },
         Some(TrayAct::ToggleBool(f)) => mut_core(core_cell, |c| {
             match f {
                 BoolFlag::Inbox => { c.config.data.inbox_mode = !c.config.data.inbox_mode; c.inbox_mode_flag.store(c.config.data.inbox_mode, Ordering::Relaxed); }
@@ -580,10 +598,21 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
         Some(TrayAct::OpenInbox) => open_file(&get_inbox_dir()),
         Some(TrayAct::CopyContact) => {
             mut_core(core_cell, |c| c.copy_text_feedback("xscanzm"));
-            let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: msg_hwnd, uID: TRAY_UID, uFlags: NIF_INFO, dwInfoFlags: NIIF_INFO, ..Default::default() };
-            fill_wide_buf(&mut nid.szInfoTitle, t(is_zh, "已复制作者联系方式", "Contact Copied"));
-            fill_wide_buf(&mut nid.szInfo, t(is_zh, "已将微信号/小红书号 [xscanzm] 复制到剪贴板！", "Copied WeChat/RED ID [xscanzm] to clipboard!"));
-            unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &nid); }
+            if no_tray {
+                mut_core(core_cell, |c| {
+                    c.toast.place_on_cursor_monitor();
+                    toast::show_toast(c, ToastKind::Info {
+                        title: t(is_zh, "已复制作者联系方式", "Contact Copied").into(),
+                        detail: t(is_zh, "已将微信号/小红书号 [xscanzm] 复制到剪贴板！", "Copied WeChat/RED ID [xscanzm] to clipboard!").into(),
+                        is_error: false,
+                    }, 2400);
+                });
+            } else {
+                let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: msg_hwnd, uID: TRAY_UID, uFlags: NIF_INFO, dwInfoFlags: NIIF_INFO, ..Default::default() };
+                fill_wide_buf(&mut nid.szInfoTitle, t(is_zh, "已复制作者联系方式", "Contact Copied"));
+                fill_wide_buf(&mut nid.szInfo, t(is_zh, "已将微信号/小红书号 [xscanzm] 复制到剪贴板！", "Copied WeChat/RED ID [xscanzm] to clipboard!"));
+                unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &nid); }
+            }
         }
         Some(TrayAct::About) => unsafe {
             msg_box(None, t(is_zh, "关于 ClipLine", "About ClipLine"), t(is_zh,
@@ -596,7 +625,7 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
 }
 
 fn quit_app(core_cell: &RefCell<AppCore>, post_quit: bool) {
-    let Ok((msg_hwnd, panel_hwnd, toast_hwnd, floats, watcher)) = core_cell.try_borrow_mut().map(|mut c| {
+    let Ok((msg_hwnd, panel_hwnd, toast_hwnd, floats, watcher, no_tray)) = core_cell.try_borrow_mut().map(|mut c| {
         if c.quitting { return Err(()); }
         c.quitting = true;
         unsafe {
@@ -607,9 +636,11 @@ fn quit_app(core_cell: &RefCell<AppCore>, post_quit: bool) {
         c.recycle_paths(flushed);
         c.save_notes(); c.save_state();
         c.renderer.release_surface(); c.toast.surface = None;
-        Ok((c.msg_hwnd, c.panel.hwnd, c.toast.hwnd, c.memo_wins.take_all_hwnds(), c.watcher.take()))
+        Ok((c.msg_hwnd, c.panel.hwnd, c.toast.hwnd, c.memo_wins.take_all_hwnds(), c.watcher.take(), c.no_tray))
     }).unwrap_or(Err(())) else { return };
-    unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: msg_hwnd, uID: TRAY_UID, ..Default::default() }); }
+    if !no_tray {
+        unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: msg_hwnd, uID: TRAY_UID, ..Default::default() }); }
+    }
     if let Some(mut w) = watcher { w.shutdown(); }
     if post_quit {
         unsafe {
@@ -631,11 +662,13 @@ pub unsafe extern "system" fn msg_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
     let Some(core_cell) = get_userdata::<RefCell<AppCore>>(hwnd) else { return DefWindowProcW(hwnd, msg, wparam, lparam); };
     let tb = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if tb != 0 && msg == tb {
-        if let Ok(c) = core_cell.try_borrow() { add_tray_icon(hwnd, c.tray_icon); }
+        if let Ok(c) = core_cell.try_borrow() { if !c.no_tray { add_tray_icon(hwnd, c.tray_icon); } }
         return LRESULT(0);
     }
     match msg {
         WM_APP_ACTIVATE => { mut_core(core_cell, |c| reveal_panel(c, true, 0.0)); LRESULT(0) }
+        WM_APP_OPEN_MENU => { show_tray_menu(core_cell, hwnd); LRESULT(0) }
+        WM_APP_QUIT | WM_CLOSE => { quit_app(core_cell, true); LRESULT(0) }
         WM_CLIPBOARDUPDATE => { borrow_or_retry(core_cell, hwnd, handle_clipboard_update, |c| &c.pending_clip); LRESULT(0) }
         WM_APP_WORKER_EVENT => { borrow_or_retry(core_cell, hwnd, handle_worker_events, |c| &c.pending_worker); LRESULT(0) }
         WM_APP_DROP_FILES | WM_APP_DROP_TEXT => {
@@ -719,6 +752,7 @@ mod tests {
                 msg_hwnd: HWND::default(), tray_icon: HICON::default(), last_self_seq: 0, worker: None, watcher: None,
                 drop_queue: Arc::new(Mutex::new(Vec::new())), memo_wins: FloatWinManager::default(),
                 pending_clip: AtomicBool::new(false), pending_worker: AtomicBool::new(false), quitting: false, system_dark: false,
+                no_tray: true, managed_by_hub: false,
             })));
             let msg_class = w!("ClipLineTestMsgClass3");
             let hinst = register_class(msg_class, Some(msg_wnd_proc), IDC_ARROW, Default::default(), false).unwrap();

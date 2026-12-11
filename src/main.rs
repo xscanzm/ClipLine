@@ -59,6 +59,22 @@ fn main() {
     }));
     enable_dpi_awareness();
 
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--quit") {
+        unsafe {
+            if let Ok(existing) = FindWindowW(w!("ClipLineMsgClass"), None) {
+                if !existing.0.is_null() {
+                    let _ = PostMessageW(existing, app::WM_APP_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        return;
+    }
+    let opts = app::LaunchOpts {
+        no_tray: args.iter().any(|a| a == "--no-tray"),
+        managed_by_hub: args.iter().any(|a| a == "--managed-by-hub"),
+    };
+
     unsafe {
         let Ok(mutex) = CreateMutexW(None, false, w!("ClipLineWindowsAppMutex_Unique")) else {
             return;
@@ -74,7 +90,7 @@ fn main() {
         }
 
         let _ = OleInitialize(None);
-        if let Err(e) = app::run_application() {
+        if let Err(e) = app::run_application(opts) {
             append_error_log("Error", &format!("{e:?}"));
         }
         OleUninitialize();
