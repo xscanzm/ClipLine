@@ -163,11 +163,13 @@ pub fn hit_test_memo_checkbox(item: &Card, local_pt: Pt, cr: Rect) -> Option<usi
     })
 }
 
-pub fn get_shot_overlay_rects(cr: Rect) -> (Rect, Rect, Rect) {
+pub fn get_shot_overlay_rects(cr: Rect) -> (Rect, Rect, Rect, Rect) {
+    let bot_y = (cr.bottom - 23.0).max(cr.top + 29.0);
     (
         Rect::from_xywh(cr.right - 23.0, cr.top + 5.0, 18.0, 18.0),
-        Rect::from_xywh(cr.left + 6.0, cr.bottom - 24.0, 18.0, 18.0),
-        Rect::from_xywh(cr.right - 23.0, cr.bottom - 24.0, 18.0, 18.0),
+        Rect::from_xywh(cr.left + 5.0, bot_y, 18.0, 18.0),
+        Rect::from_xywh(cr.right - 45.0, bot_y, 18.0, 18.0),
+        Rect::from_xywh(cr.right - 23.0, bot_y, 18.0, 18.0),
     )
 }
 
@@ -230,7 +232,7 @@ pub enum HitPart {
     ClipCapsuleCopy, ClipCapsuleClose, ClipCapsule,
     ClipBtnSelect, ClipBtnAll, ClipBtnExit,
     MemoBtnPin, MemoBtnCopy, MemoCheckbox,
-    ShotCheck, ShotQuickLook, ShotPin, Cross, Card,
+    ShotCheck, ShotQuickLook, ShotStar, ShotPin, Cross, Card,
 }
 
 #[derive(Debug, Clone)]
@@ -268,10 +270,12 @@ pub fn hit_test(pt: Pt, state: &LineState, cards: &[&Card], layouts: &[CardLayou
             if b1.contains(lp) { return Some(hit_card(&it.id, if it.as_clip().is_some_and(|c| c.multi_select) { HitPart::ClipBtnAll } else { HitPart::ClipBtnSelect })); }
             if b2.contains(lp) { return Some(hit_card(&it.id, HitPart::ClipBtnExit)); }
         }
+        if lay.cross_rect.contains(lp) && (it.anim.hovered || it.is_clip() || it.is_memo()) { return Some(hit_card(&it.id, HitPart::Cross)); }
         if let Some(shot) = it.as_shot() {
-            let (chk_r, ql_r, pin_r) = get_shot_overlay_rects(lay.card_rect);
+            let (chk_r, ql_r, star_r, pin_r) = get_shot_overlay_rects(lay.card_rect);
             if (it.anim.hovered || shot.selected_order.is_some() || sel_shots > 0) && chk_r.contains(lp) { return Some(hit_card(&it.id, HitPart::ShotCheck)); }
             if it.anim.hovered && ql_r.contains(lp) { return Some(hit_card(&it.id, HitPart::ShotQuickLook)); }
+            if (it.anim.hovered || shot.starred) && star_r.contains(lp) { return Some(hit_card(&it.id, HitPart::ShotStar)); }
             if (it.anim.hovered || shot.pinned_desktop) && pin_r.contains(lp) { return Some(hit_card(&it.id, HitPart::ShotPin)); }
         }
         if it.is_memo() {
@@ -279,7 +283,6 @@ pub fn hit_test(pt: Pt, state: &LineState, cards: &[&Card], layouts: &[CardLayou
             if pin_r.contains(lp) { return Some(hit_card(&it.id, HitPart::MemoBtnPin)); }
             if cp_r.contains(lp) { return Some(hit_card(&it.id, HitPart::MemoBtnCopy)); }
         }
-        if lay.cross_rect.contains(lp) && (it.anim.hovered || it.is_clip() || it.is_memo()) { return Some(hit_card(&it.id, HitPart::Cross)); }
         if lay.card_rect.contains(lp) {
             if let Some(clip) = it.as_clip() {
                 let (ri, del, pin) = hit_test_row(it, if clip.page_index == 0 { c1_len } else { c2_len }, lp, lay.card_rect);
@@ -351,5 +354,31 @@ mod tests {
         let body = get_memo_body_rect(layouts[0].card_rect);
         let h_chk = hit_test(Pt::new(body.left + 6.0, body.top + MEMO_ROW_HEIGHT * 1.5), &line, &cards, &layouts, 1920.0, 0.0, ph, cap_y).unwrap();
         assert_eq!((h_chk.part, h_chk.row_idx), (HitPart::MemoCheckbox, Some(1)));
+    }
+
+    #[test]
+    fn short_and_narrow_shots_have_non_overlapping_buttons() {
+        use crate::model::calculate_photo_size;
+        let overlaps = |a: Rect, b: Rect| a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+        for (ow, oh) in [(1920.0, 100.0), (100.0, 1920.0), (1920.0, 1080.0), (200.0, 200.0)] {
+            let (pw, ph) = calculate_photo_size(ow, oh);
+            let mut line = LineState::default();
+            let (id, _) = line.hang_screenshot(PathBuf::from(r"C:\tmp\edge.png"), ThumbBitmap { width: 4, height: 4, bgra: vec![0; 64] }, pw, ph, ow as u32, oh as u32);
+            let id = id.unwrap();
+            (line.screenshots[0].anim.tilt, line.screenshots[0].anim.swing, line.screenshots[0].anim.hovered) = (0.0, 0.0, true);
+            let cards = line.visible_cards();
+            let layouts = compute_card_layouts(&cards, 1920.0, 0.0, 0.0);
+            let (chk, ql, star, pin) = get_shot_overlay_rects(layouts[0].card_rect);
+            let btns = [layouts[0].cross_rect, chk, ql, star, pin];
+            for i in 0..btns.len() {
+                for j in (i + 1)..btns.len() {
+                    assert!(!overlaps(btns[i], btns[j]), "buttons {i} and {j} overlap for {ow}x{oh}: {:?} vs {:?}", btns[i], btns[j]);
+                }
+            }
+            let (ph_m, cap_y) = compute_panel_metrics(&cards, &layouts, false);
+            assert_eq!(hit_test(Pt::new(layouts[0].cross_rect.center_x(), layouts[0].cross_rect.center_y()), &line, &cards, &layouts, 1920.0, 0.0, ph_m, cap_y).unwrap().part, HitPart::Cross);
+            assert_eq!(hit_test(Pt::new(star.center_x(), star.center_y()), &line, &cards, &layouts, 1920.0, 0.0, ph_m, cap_y).unwrap().part, HitPart::ShotStar);
+            let _ = id;
+        }
     }
 }

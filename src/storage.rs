@@ -51,6 +51,7 @@ pub struct StoredV2 {
     #[serde(default)] pub snippets: Vec<SnippetRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub screenshot_last_used: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub pinned_shots: Vec<PinnedShotRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub starred_shots: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub ocr_cache: BTreeMap<String, String>,
 }
 

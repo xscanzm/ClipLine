@@ -397,6 +397,7 @@ fn handle_left_down(core_cell: &RefCell<AppCore>, hwnd: HWND, lparam: LPARAM) {
             HitPart::Cross => hit.card_id.map(|cid| Action::DiscardCard { card_id: cid, force_memo: false }),
             HitPart::ShotCheck => hit.card_id.map(Action::ToggleShotSelect),
             HitPart::ShotQuickLook => hit.card_id.map(Action::OpenQuickLook),
+            HitPart::ShotStar => hit.card_id.map(Action::ToggleStarShot),
             HitPart::ShotPin => hit.card_id.map(Action::TogglePinShot),
             HitPart::Card => {
                 let Some(cid) = hit.card_id else { return };
@@ -478,6 +479,7 @@ fn build_context_menu(core: &AppCore, hit: &crate::layout::HitResult) -> Option<
             .item(t(is_zh, "识别图中文字 (OCR)", "Extract Text (OCR)"), CtxAct::Act(Action::OcrShot { card_id: cid.clone(), path: s.path.clone() }))
             .item(t(is_zh, "快速预览 (Quick Look)", "Quick Look"), CtxAct::Act(Action::OpenQuickLook(cid.clone())))
             .item(if s.pinned_desktop { t(is_zh, "取消桌面贴图", "Unpin from desktop") } else { t(is_zh, "贴到桌面", "Pin to desktop") }, CtxAct::Act(Action::TogglePinShot(cid.clone())))
+            .item(if s.starred { t(is_zh, "取消长期保留", "Unstar & expire normally") } else { t(is_zh, "长期保留（免自动清除）", "Star & keep forever") }, CtxAct::Act(Action::ToggleStarShot(cid.clone())))
             .item(t(is_zh, "打开", "Open"), CtxAct::File(s.path.clone()))
             .item(t(is_zh, "编辑 / 标记", "Markup / Edit"), CtxAct::Act(Action::MarkupCard(cid.clone())))
             .item(t(is_zh, "在文件资源管理器中显示", "Show in File Explorer"), CtxAct::Explore(s.path.clone()));

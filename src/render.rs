@@ -195,7 +195,8 @@ unsafe fn paint_card(
     }
 
     let cr = lay.card_rect;
-    ctx.draw_card_shadow(cr, if item.is_shot() { FRAME_RADIUS } else { 12.0 }, item.anim.hover_t);
+    let card_rad = if item.is_shot() { FRAME_RADIUS.min(cr.width() * 0.25).min(cr.height() * 0.25).max(6.0) } else { 12.0 };
+    ctx.draw_card_shadow(cr, card_rad, item.anim.hover_t);
     if item.is_memo() { paint_memo_card(ctx, item, cr, hovered_id, hovered_part, is_zh); }
     else if item.is_clip() { paint_clip_card(ctx, state, item, cr, hovered_id, hovered_part, is_zh, now); }
     else { paint_shot_card(ctx, thumb_cache, item, cr, sel_order.is_some()); }
@@ -218,7 +219,7 @@ unsafe fn paint_card(
     }
 
     if let Some(shot) = item.as_shot().filter(|_| !item.anim.falling) {
-        let (chk_r, ql_r, pin_r) = get_shot_overlay_rects(cr);
+        let (chk_r, ql_r, star_r, pin_r) = get_shot_overlay_rects(cr);
         if item.anim.hovered || sel_order.is_some() || has_any_sel_shot {
             let (rad, fill, bd) = if sel_order.is_some() { (chk_r.width() * 0.5, Rgba::rgb(59, 130, 246), Rgba::rgb(255, 255, 255)) } else { (chk_r.width() * 0.5, Rgba::new(255, 255, 255, 220), Rgba::new(120, 130, 145, 180)) };
             ctx.fill_ellipse(chk_r.center_x(), chk_r.center_y(), rad, rad, fill);
@@ -228,6 +229,11 @@ unsafe fn paint_card(
         if item.anim.hovered {
             let ql_hov = same_card && hovered_part == Some(HitPart::ShotQuickLook);
             draw_circle_btn(ctx, ql_r, ctx.theme.capsule_bg, ctx.theme.capsule_border, Icon::Eye, 10.0, if ql_hov { ctx.theme.capsule_accent } else { ctx.theme.capsule_text });
+        }
+        if item.anim.hovered || shot.starred {
+            let star_hov = same_card && hovered_part == Some(HitPart::ShotStar);
+            let fg = if shot.starred { Rgba::rgb(255, 255, 255) } else if star_hov { Rgba::rgb(245, 158, 11) } else { ctx.theme.capsule_text };
+            draw_circle_btn(ctx, star_r, if shot.starred { Rgba::rgb(245, 158, 11) } else { ctx.theme.capsule_bg }, ctx.theme.capsule_border, Icon::Star(shot.starred), 9.5, fg);
         }
         if item.anim.hovered || shot.pinned_desktop {
             let pin_hov = same_card && hovered_part == Some(HitPart::ShotPin);
@@ -280,23 +286,29 @@ unsafe fn paint_shot_capsule(ctx: &DrawCtx<'_>, count: usize, width: f32, y: f32
 
 unsafe fn paint_shot_card(ctx: &DrawCtx<'_>, thumb_cache: &HashMap<String, (u64, ID2D1BitmapBrush, f32, f32)>, item: &Card, cr: Rect, selected: bool) {
     let Some(shot) = item.as_shot() else { return };
+    let rad = FRAME_RADIUS.min(cr.width() * 0.25).min(cr.height() * 0.25).max(6.0);
     if let Some(glass) = ctx.linear_brush(pt2(cr.left, cr.top), pt2(cr.left, cr.bottom), &[(0.0, col_rgba(ctx.theme.frame_top)), (1.0, col_rgba(ctx.theme.frame_bot))]) {
-        ctx.rt.FillRoundedRectangle(&d2d_rrect(cr, FRAME_RADIUS), &glass);
+        ctx.rt.FillRoundedRectangle(&d2d_rrect(cr, rad), &glass);
     }
     if selected {
-        ctx.stroke_rrect(cr, FRAME_RADIUS, Rgba::rgb(59, 130, 246), 2.2);
+        ctx.stroke_rrect(cr, rad, Rgba::rgb(59, 130, 246), 2.2);
     } else {
         if let Some(bd) = ctx.linear_brush(pt2(cr.left, cr.top), pt2(cr.left, cr.bottom), &[(0.0, col_rgba(ctx.theme.frame_border_top)), (0.5, col_rgba(ctx.theme.frame_border_mid)), (1.0, col_rgba(ctx.theme.frame_border_bot))]) {
-            ctx.rt.DrawRoundedRectangle(&d2d_rrect(cr, FRAME_RADIUS), &bd, 1.0, None);
+            ctx.rt.DrawRoundedRectangle(&d2d_rrect(cr, rad), &bd, 1.0, None);
         }
-        ctx.stroke_rrect(cr, FRAME_RADIUS, Rgba::new(0, 0, 0, 20), 0.5);
+        ctx.stroke_rrect(cr, rad, if shot.starred { Rgba::new(245, 158, 11, 185) } else { Rgba::new(0, 0, 0, 20) }, if shot.starred { 1.5 } else { 0.5 });
     }
     let pr = cr.adjusted(FRAME_INSET, FRAME_INSET, -FRAME_INSET, -FRAME_INSET);
-    let inner_rad = (FRAME_RADIUS - FRAME_INSET).max(2.0);
+    let inner_rad = (rad - FRAME_INSET).max(2.0);
+    if shot.photo_w < pr.width() - 0.5 || shot.photo_h < pr.height() - 0.5 {
+        ctx.fill_rrect(pr, inner_rad, if ctx.theme.dark { Rgba::new(22, 27, 36, 220) } else { Rgba::new(238, 242, 247, 235) });
+    }
+    let img_r = Rect::from_xywh(pr.left + (pr.width() - shot.photo_w) * 0.5, pr.top + (pr.height() - shot.photo_h) * 0.5, shot.photo_w, shot.photo_h);
+    let img_rad = inner_rad.min(img_r.width() * 0.25).min(img_r.height() * 0.25).max(3.0);
     if let Some((_, brush, bw, bh)) = thumb_cache.get(&item.id) {
-        brush.SetTransform(&Matrix3x2 { M11: if *bw > 0.0 { shot.photo_w / *bw } else { 1.0 }, M12: 0.0, M21: 0.0, M22: if *bh > 0.0 { shot.photo_h / *bh } else { 1.0 }, M31: pr.left + (pr.width() - shot.photo_w) * 0.5, M32: pr.top + (pr.height() - shot.photo_h) * 0.5 });
-        ctx.rt.FillRoundedRectangle(&d2d_rrect(pr, inner_rad), brush);
-    } else { ctx.fill_rrect(pr, inner_rad, Rgba::rgb(230, 235, 242)); }
+        brush.SetTransform(&Matrix3x2 { M11: if *bw > 0.0 { shot.photo_w / *bw } else { 1.0 }, M12: 0.0, M21: 0.0, M22: if *bh > 0.0 { shot.photo_h / *bh } else { 1.0 }, M31: img_r.left, M32: img_r.top });
+        ctx.rt.FillRoundedRectangle(&d2d_rrect(img_r, img_rad), brush);
+    } else { ctx.fill_rrect(img_r, img_rad, Rgba::rgb(230, 235, 242)); }
     ctx.stroke_rrect(pr, inner_rad, Rgba::new(255, 255, 255, 50), 0.6);
 }
 
@@ -508,13 +520,15 @@ mod tests {
             (c.copied_row, c.copied_row_time) = (Some(1), now_unix_secs());
         }
         for (i, (r, g, b)) in [(50, 120, 220), (220, 95, 110), (45, 175, 130)].into_iter().enumerate() {
-            line.hang_screenshot(std::path::PathBuf::from(format!(r"C:\tmp\smoke_{i}.png")), make_sample_thumb(r, g, b), 136.0, 92.0, 1920, 1080);
+            let (pw, ph, ow, oh) = if i == 1 { let (bw, bh) = crate::model::calculate_photo_size(1920.0, 160.0); (bw, bh, 1920, 160) } else { (136.0, 92.0, 1920, 1080) };
+            line.hang_screenshot(std::path::PathBuf::from(format!(r"C:\tmp\smoke_{i}.png")), make_sample_thumb(r, g, b), pw, ph, ow, oh);
         }
         for s in &mut line.screenshots { s.anim.swing = 0.0; }
-        let (s0, s1) = (line.screenshots[0].id.clone(), line.screenshots[1].id.clone());
+        let (s0, s1, s2) = (line.screenshots[0].id.clone(), line.screenshots[1].id.clone(), line.screenshots[2].id.clone());
+        line.toggle_star_shot(&s2);
         line.toggle_screenshot_select(&s0);
-        (line.screenshots[1].anim.hovered, line.screenshots[1].anim.hover_t) = (true, 1.0);
-        line.screenshots[2].anim.copied_time = now_unix_secs();
+        if let Some(c) = line.screenshots.iter_mut().find(|c| c.id == s1) { (c.anim.hovered, c.anim.hover_t) = (true, 1.0); }
+        if let Some(c) = line.screenshots.iter_mut().find(|c| c.id == s0) { c.anim.copied_time = now_unix_secs(); }
 
         let now = now_unix_secs();
         renderer.render(&line, 0.0, false, true, Some(&s1), Some(HitPart::Card), now).unwrap();

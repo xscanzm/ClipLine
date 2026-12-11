@@ -99,7 +99,7 @@ pub enum Action {
     ToggleSelectSnippet { card_id: String, row_idx: usize, range: bool }, ClearAllSnippets,
     CopyShot(String), CopyShotByPath(PathBuf), CopySelectedShots, StitchSelected(StitchDir),
     OcrShot { card_id: String, path: PathBuf }, ToggleShotSelect(String), RangeSelectShot(String),
-    TogglePinShot(String), SaveShotToDesktop(String), OpenQuickLook(String), MarkupCard(String),
+    TogglePinShot(String), ToggleStarShot(String), SaveShotToDesktop(String), OpenQuickLook(String), MarkupCard(String),
     DiscardCard { card_id: String, force_memo: bool }, TrashExternalShot(String), ClearAllHistory,
     ClearAllSelections, ClearSelectionsAndSyncHotkeys, RestoreUndo, ScrollPanel(f32),
     ToggleOrOpenSearch, SetSearchQuery(String), SetFilter(CardFilter), CopyFirstSearchMatch, SavePinnedShotsState,
@@ -272,6 +272,10 @@ impl AppCore {
                 s.pinned_desktop = !s.pinned_desktop; play_tink(sound_on); (d.render, d.save_state) = (true, true);
                 se.push(SideEffect::TogglePinShotWindow(s.path.clone()));
             },
+            Action::ToggleStarShot(cid) => if let Some(on) = self.state.toggle_star_shot(&cid) {
+                if on { play_tink(sound_on); } else { play_pop(sound_on); }
+                d = DirtyFlags { save_state: true, render: true, anim: true, ..Default::default() };
+            },
             Action::SaveShotToDesktop(cid) => if self.state.find_card(&cid).and_then(|c| c.as_shot()).is_some_and(|s| save_to_desktop(&s.path).is_some()) {
                 self.state.drop_card(&cid); d = DirtyFlags { save_state: true, ..DirtyFlags::ui_all() };
             },
@@ -309,11 +313,20 @@ impl AppCore {
                 d = DirtyFlags { save_state: true, ..DirtyFlags::ui_all() };
             },
             Action::ClearAllHistory => {
-                let (inbox, mut seen, mut to_recycle) = (get_inbox_dir(), std::collections::HashSet::new(), Vec::new());
-                for p in self.state.screenshots.iter().filter(|s| !s.anim.falling).filter_map(|s| s.as_shot()).map(|d| d.path.clone())
+                let inbox = get_inbox_dir();
+                let protected: std::collections::HashSet<String> = self.state.screenshots.iter()
+                    .filter(|s| !s.anim.falling).filter_map(|s| s.as_shot())
+                    .filter(|d| d.starred || d.pinned_desktop)
+                    .map(|d| normalize_path_key(&d.path)).collect();
+                let (mut seen, mut to_recycle) = (std::collections::HashSet::new(), Vec::new());
+                for p in self.state.screenshots.iter().filter(|s| !s.anim.falling).filter_map(|s| s.as_shot())
+                    .filter(|d| !d.starred && !d.pinned_desktop).map(|d| d.path.clone())
                     .filter(|p| is_in_inbox(p, &inbox) && p.exists())
                     .chain(std::fs::read_dir(&inbox).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && transfer::is_image_path(p)))
-                { if seen.insert(normalize_path_key(&p)) { to_recycle.push(p); } }
+                {
+                    let key = normalize_path_key(&p);
+                    if !protected.contains(&key) && seen.insert(key) { to_recycle.push(p); }
+                }
                 let (shots, snippets) = self.state.clear_history();
                 if !shots.is_empty() || !snippets.is_empty() || !to_recycle.is_empty() {
                     play_pop(sound_on);

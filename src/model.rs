@@ -15,6 +15,8 @@ pub const ROW_HEIGHT: f32 = 22.0;
 pub const HEADER_HEIGHT: f32 = 24.0;
 pub const MAX_PHOTO_W: f32 = PHOTO_CARD_WIDTH - 14.0;
 pub const MAX_PHOTO_H: f32 = 104.0;
+pub const MIN_SHOT_CARD_W: f32 = 96.0;
+pub const MIN_SHOT_CARD_H: f32 = 56.0;
 pub const THUMB_SUPERSAMPLE: f32 = 2.0;
 pub const FRAME_RADIUS: f32 = 16.0;
 pub const FRAME_INSET: f32 = 4.0;
@@ -139,7 +141,9 @@ pub fn calculate_photo_size(ow: f32, oh: f32) -> (f32, f32) {
     let s = (MAX_PHOTO_W / ow).min(MAX_PHOTO_H / oh);
     (ow * s, oh * s)
 }
-pub fn calculate_card_size(pw: f32, ph: f32) -> (f32, f32) { (pw + FRAME_INSET * 2.0, ph + FRAME_INSET * 2.0) }
+pub fn calculate_card_size(pw: f32, ph: f32) -> (f32, f32) {
+    ((pw + FRAME_INSET * 2.0).max(MIN_SHOT_CARD_W), (ph + FRAME_INSET * 2.0).max(MIN_SHOT_CARD_H))
+}
 pub fn fade_alpha(since: f64, now: f64) -> f32 {
     if since <= 0.0 { return 0.0; }
     let e = (now - since) as f32;
@@ -274,7 +278,7 @@ impl MemoData {
 pub struct ShotData {
     pub path: PathBuf, pub photo_w: f32, pub photo_h: f32, pub orig_w: u32, pub orig_h: u32,
     pub thumb: Option<ThumbBitmap>, pub thumb_gen: u64,
-    pub selected_order: Option<u32>, pub ocr_text: Option<String>, pub pinned_desktop: bool,
+    pub selected_order: Option<u32>, pub ocr_text: Option<String>, pub pinned_desktop: bool, pub starred: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -342,7 +346,7 @@ impl Card {
     }
     pub fn new_screenshot(path: PathBuf, thumb: ThumbBitmap, pw: f32, ph: f32, ow: u32, oh: u32) -> Self {
         let (now, (cw, ch)) = (now_unix_secs(), calculate_card_size(pw, ph));
-        Self { id: format!("shot_{}", next_rand_u64() % 1_000_000_000), created_time: now, last_used_time: now, card_w: cw, card_h: ch, anim: CardAnim::new(rand_range_f32(-2.2, 2.2), 18.0), body: CardBody::Shot(ShotData { path, photo_w: pw, photo_h: ph, orig_w: ow, orig_h: oh, thumb: Some(thumb), thumb_gen: 1, selected_order: None, ocr_text: None, pinned_desktop: false }) }
+        Self { id: format!("shot_{}", next_rand_u64() % 1_000_000_000), created_time: now, last_used_time: now, card_w: cw, card_h: ch, anim: CardAnim::new(rand_range_f32(-2.2, 2.2), 18.0), body: CardBody::Shot(ShotData { path, photo_w: pw, photo_h: ph, orig_w: ow, orig_h: oh, thumb: Some(thumb), thumb_gen: 1, selected_order: None, ocr_text: None, pinned_desktop: false, starred: false }) }
     }
     pub fn from_memo_record(rec: &MemoRecord) -> Self {
         let lines = parse_memo_lines(&rec.content);
