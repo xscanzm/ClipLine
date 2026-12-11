@@ -60,7 +60,6 @@ pub struct WorkerBridge {
     tx: Sender<WorkerTask>,
     pub events: Arc<Mutex<Vec<WorkerEvent>>>,
     last_clip_hash: Arc<Mutex<Option<u64>>>,
-    known_files: Arc<Mutex<HashSet<String>>>,
 }
 
 impl WorkerBridge {
@@ -80,12 +79,8 @@ impl WorkerBridge {
     pub fn check_and_mark_text_hash(&self, text: &str) -> bool {
         self.is_dup_hash(sampled_content_hash(text.as_bytes()) ^ 0xA5A5_5A5A)
     }
-    pub fn load_clipboard_files(&self, files: Vec<PathBuf>, move_to_inbox: bool) {
-        for p in files {
-            if self.known_files.lock().map(|mut kf| kf.insert(normalize_path_key(&p))).unwrap_or(true) {
-                let _ = self.tx.send(WorkerTask::LoadImageFile { path: p, move_to_inbox });
-            }
-        }
+    pub fn load_clipboard_files(&self, files: Vec<PathBuf>) {
+        for p in files { let _ = self.tx.send(WorkerTask::LoadImageFile { path: p, move_to_inbox: false }); }
     }
     pub fn request_stitch(&self, paths: Vec<PathBuf>, dir: StitchDir) { let _ = self.tx.send(WorkerTask::StitchImages { paths, dir }); }
     pub fn prepare_single_copy(&self, card_id: String, path: PathBuf) { let _ = self.tx.send(WorkerTask::PrepareSingleCopy { card_id, path }); }
@@ -139,7 +134,7 @@ impl WatcherHandle {
 
         let stop_event = unsafe { CreateEventW(None, true, false, None).unwrap_or_default() };
         let markup_map: Arc<Mutex<HashMap<String, (SystemTime, Instant)>>> = Arc::new(Mutex::new(HashMap::new()));
-        let bridge = WorkerBridge { tx: tx.clone(), events: events.clone(), last_clip_hash, known_files: known_files.clone() };
+        let bridge = WorkerBridge { tx: tx.clone(), events: events.clone(), last_clip_hash };
         let (hwnd_raw, kf_w, mm_w) = (msg_hwnd.0 as isize, known_files.clone(), markup_map.clone());
         let mut threads = vec![thread::spawn(move || {
             unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
@@ -351,5 +346,42 @@ mod tests {
 
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_files_never_move_source_even_when_inbox_mode_enabled() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let dir = std::env::temp_dir().join(format!("clipline_clipref_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_png = dir.join("source_photo.png");
+        let png = crate::imaging::encode_bgra_buffer_to_png(4, 4, &[200u8; 4 * 4 * 4]).unwrap();
+        std::fs::write(&src_png, &png).unwrap();
+
+        let (off, inbox_on) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let mut watcher = WatcherHandle::start(HWND::default(), off.clone(), off, inbox_on);
+        let poll_shot = || -> Option<PathBuf> {
+            for _ in 0..100 {
+                for ev in watcher.bridge.drain_events() {
+                    if let WorkerEvent::NewScreenshot { path, .. } = ev { return Some(path); }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            None
+        };
+
+        watcher.bridge.load_clipboard_files(vec![src_png.clone()]);
+        let path1 = poll_shot().expect("first copied image event");
+        assert!(src_png.exists(), "source image must remain in place");
+        assert_eq!(normalize_path_key(&path1), normalize_path_key(&src_png));
+
+        watcher.bridge.load_clipboard_files(vec![src_png.clone()]);
+        let path2 = poll_shot().expect("re-copied image event");
+        assert!(src_png.exists(), "source image must remain intact after re-copy");
+        assert_eq!(normalize_path_key(&path2), normalize_path_key(&src_png));
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { CoUninitialize(); }
     }
 }

@@ -5,7 +5,7 @@
 > **开发者 / 作者**：周一（微信 & 小红书：**xscanzm**）  
 > **灵感来源**：macOS 开源热门项目 [alejandrobujan/tendedero](https://github.com/alejandrobujan/tendedero)
 >
-> **ClipLine（桌贴）v3.0.0** 基于 **Rust + Win32 + Direct2D + DirectWrite + WIC + Windows Runtime OCR + OLE** 原生构建，单文件免安装、零外部运行库依赖；在补齐深浅主题、即时搜索、离线 OCR、Quick Look 预览与 5 秒撤销的同时，将 19 个模块精简合并为 **17 个高内聚模块**，生产代码行数较重构前砍掉 **50.4%**（`12,776 → 6,335` 行）。
+> **ClipLine（桌贴）v3.0.0** 基于 **Rust + Win32 + Direct2D + DirectWrite + WIC + Windows Runtime OCR + OLE** 原生构建，单文件免安装、零外部运行库依赖；在补齐深浅主题、即时搜索、离线 OCR、Quick Look 预览与 5 秒撤销的同时，将 19 个模块精简合并为 **17 个高内聚模块**，生产代码行数较重构前砍掉 **50.4%**（`12,776 → 6,336` 行）。
 
 ---
 
@@ -13,8 +13,8 @@
 
 | 指标 | 实测结果 | 说明 |
 | :--- | :--- | :--- |
-| **单文件体积** | **783.5 KB（`802,304` 字节 `dist\ClipLine.exe`）** | 静态链接 CRT，集成全套 v3.0 能力，对比早期 Python/PyQt6 方案（178.34 MB）缩小约 **227×** |
-| **代码精简度** | **17 个模块 · 6,335 行生产代码**（总 7,033 行，含 698 行测试） | 较 git `HEAD`（19 文件 · 12,776 行生产代码 / 437,749 B）行数减少 **50.4%**、字符字节缩减 **14.2%** |
+| **单文件体积** | **784.0 KB（`802,816` 字节 `dist\ClipLine.exe`）** | 静态链接 CRT，集成全套 v3.0 能力，对比早期 Python/PyQt6 方案（178.34 MB）缩小约 **227×** |
+| **代码精简度** | **17 个模块 · 6,336 行生产代码**（总 7,075 行，含 739 行测试） | 较 git `HEAD`（19 文件 · 12,776 行生产代码 / 437,749 B）行数减少 **50.4%** |
 | **Release 性能 (`BENCH_V3`)** | 1080p 2× 超采样缩略图 **21.03 ms** · 面板整帧渲染 **17.48 ms**（最短 **12.60 ms**）· 5 张 1080p 拼长图 **242.54 ms** | 纯软件 Direct2D 渲染（`D2D1_RENDER_TARGET_TYPE_SOFTWARE`）与 4 层高斯软阴影 |
 | **内存与待机设计** | 收起立即释放渲染画布（`release_surface`）与停止动画定时器 | 基于 `WM_CLIPBOARDUPDATE`、`ReadDirectoryChangesW` 与 `GetLastInputInfo` 事件驱动，待机零轮询 |
 

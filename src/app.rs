@@ -432,7 +432,7 @@ fn handle_clipboard_update(core: &mut AppCore) {
     match transfer::read_clipboard(core.msg_hwnd) {
         ClipboardSnapshot::PngBytes(b) => if let Some(w) = &core.worker { w.send_clipboard_png(b); },
         ClipboardSnapshot::DibBytes(b) => if let Some(w) = &core.worker { w.send_clipboard_dib(b); },
-        ClipboardSnapshot::ImageFiles(f) => if let Some(w) = &core.worker { w.load_clipboard_files(f, core.config.data.inbox_mode); },
+        ClipboardSnapshot::ImageFiles(f) => if let Some(w) = &core.worker { w.load_clipboard_files(f); },
         ClipboardSnapshot::Text(text) => {
             if !core.worker.as_ref().is_some_and(|w| w.check_and_mark_text_hash(&text)) && core.state.hang_text(&text).is_some() {
                 core.save_state(); play_tink(core.config.data.sound_on);
@@ -626,10 +626,10 @@ pub unsafe extern "system" fn msg_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
         WM_CLIPBOARDUPDATE => { borrow_or_retry(core_cell, hwnd, handle_clipboard_update, |c| &c.pending_clip); LRESULT(0) }
         WM_APP_WORKER_EVENT => { borrow_or_retry(core_cell, hwnd, handle_worker_events, |c| &c.pending_worker); LRESULT(0) }
         WM_APP_DROP_FILES | WM_APP_DROP_TEXT => {
-            if let Ok((items, worker, mv)) = core_cell.try_borrow().map(|c| (c.drop_queue.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default(), c.worker.clone(), c.config.data.inbox_mode)) {
+            if let Ok((items, worker)) = core_cell.try_borrow().map(|c| (c.drop_queue.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default(), c.worker.clone())) {
                 for it in items {
                     match it {
-                        DropPayload::Files(f) => if let Some(w) = &worker { w.load_clipboard_files(f, mv); },
+                        DropPayload::Files(f) => if let Some(w) = &worker { w.load_clipboard_files(f); },
                         DropPayload::Text(t) => mut_core(core_cell, |c| if c.state.hang_text(&t).is_some() { c.save_state(); play_tink(c.config.data.sound_on); reveal_panel(c, false, 3.0); }),
                     }
                 }
@@ -743,5 +743,9 @@ mod tests {
             }
         }
         assert!(!include_str!("sys.rs").split("#[cfg(test)]").next().unwrap_or("").contains(r"C:\Windows"), "src/sys.rs must not hardcode C:\\Windows");
+        let app_prod = include_str!("app.rs").split("#[cfg(test)]").next().unwrap_or("");
+        assert!(!app_prod.contains("load_clipboard_files(f,") && !app_prod.contains("load_clipboard_files(files,"), "app.rs must not pass move_to_inbox to load_clipboard_files");
+        let watcher_prod = include_str!("watcher.rs").split("#[cfg(test)]").next().unwrap_or("");
+        assert!(!watcher_prod.contains("fn load_clipboard_files(&self, files: Vec<PathBuf>, move_to_inbox"), "load_clipboard_files must never accept move_to_inbox");
     }
 }

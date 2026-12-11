@@ -162,6 +162,12 @@ pub fn read_clipboard(owner: HWND) -> ClipboardSnapshot {
                 return ClipboardSnapshot::PngBytes(bytes);
             }
             if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+                let is_cut = clip_bytes(RegisterClipboardFormatW(w!("Preferred DropEffect")))
+                    .is_some_and(|b| b.len() >= 4 && {
+                        let eff = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        (eff & DROPEFFECT_MOVE.0) != 0 && (eff & DROPEFFECT_COPY.0) == 0
+                    });
+                if is_cut { return ClipboardSnapshot::Empty; }
                 if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
                     let files = extract_hdrop_image_files(HDROP(h.0));
                     if !files.is_empty() { return ClipboardSnapshot::ImageFiles(files); }
