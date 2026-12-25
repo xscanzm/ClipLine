@@ -51,9 +51,10 @@ use crate::state::CardFilter;
 use crate::storage::{DesktopRect, PinnedShotRecord};
 use crate::sys::normalize_path_key;
 use crate::win::{
-    apply_dwm_appearance, client_rect, create_dc_rt, create_ui_font, cursor_monitor, get_userdata,
-    invalidate, is_key_down, lparam_pt, monitor_from_point, monitor_from_rect, post_close,
-    read_window_text, register_class, show_fg, to_wide_null, track_mouse_leave, window_rect,
+    apply_dwm_appearance, apply_peek_protection, client_rect, create_dc_rt, create_ui_font,
+    cursor_monitor, get_userdata, invalidate, is_key_down, lparam_pt, monitor_from_point,
+    monitor_from_rect, post_close, read_window_text, register_class, set_capture_excluded,
+    show_fg, to_wide_null, track_mouse_leave, window_rect, GlassBacker,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -118,7 +119,8 @@ enum FloatMode {
 }
 
 struct FloatWinData {
-    core_ptr: *const RefCell<AppCore>, is_zh: bool, dark: bool, dpi: f32, topmost: bool, opacity: u8,
+    core_ptr: *const RefCell<AppCore>, is_zh: bool, dark: bool, glass: bool, exclude_capture: bool, dpi: f32, topmost: bool, opacity: u8,
+    backer: Option<GlassBacker>,
     edit_hwnd: HWND, edit_font: HFONT, bg_brush: HBRUSH,
     rt: Option<ID2D1DCRenderTarget>, solid: Option<ID2D1SolidColorBrush>,
     hovered_btn: Option<BtnId>, copied_flash: bool, suppress_change: bool, suppress_deactivate: bool, tracking_leave: bool,
@@ -126,8 +128,22 @@ struct FloatWinData {
 }
 
 impl FloatWinData {
-    fn new(core_cell: &RefCell<AppCore>, dpi: f32, is_zh: bool, dark: bool, topmost: bool, opacity: u8, mode: FloatMode) -> Self {
-        Self { core_ptr: core_cell as *const _, is_zh, dark, dpi, topmost, opacity, edit_hwnd: HWND::default(), edit_font: HFONT::default(), bg_brush: HBRUSH::default(), rt: None, solid: None, hovered_btn: None, copied_flash: false, suppress_change: false, suppress_deactivate: false, tracking_leave: false, mode }
+    #[allow(clippy::too_many_arguments)]
+    fn new(core_cell: &RefCell<AppCore>, dpi: f32, is_zh: bool, dark: bool, glass: bool, exclude_capture: bool, topmost: bool, opacity: u8, mode: FloatMode) -> Self {
+        Self { core_ptr: core_cell as *const _, is_zh, dark, glass, exclude_capture, dpi, topmost, opacity, backer: None, edit_hwnd: HWND::default(), edit_font: HFONT::default(), bg_brush: HBRUSH::default(), rt: None, solid: None, hovered_btn: None, copied_flash: false, suppress_change: false, suppress_deactivate: false, tracking_leave: false, mode }
+    }
+    fn wants_glass(&self) -> bool {
+        self.glass && matches!(self.mode, FloatMode::QuickLook { .. } | FloatMode::SearchBar { .. })
+    }
+    unsafe fn sync_backer(&mut self, hwnd: HWND, visible: bool) {
+        if !self.wants_glass() {
+            if let Some(b) = self.backer.as_mut() { b.hide(); }
+            return;
+        }
+        let Some(wr) = window_rect(hwnd) else { return };
+        let rect = [wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top];
+        let (rad, dark, topmost, excl) = (8.0 * self.scale(), self.dark, self.topmost, self.exclude_capture);
+        GlassBacker::sync_slot(&mut self.backer, hwnd, true, rect, rad, dark, visible, topmost, excl);
     }
     fn scale(&self) -> f32 { (self.dpi / 96.0).max(1.0) }
     fn dip(&self, v: f32) -> i32 { (v * self.scale()).round() as i32 }
@@ -512,7 +528,7 @@ unsafe extern "system" fn float_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             let cap = matches!(d.mode, FloatMode::PinnedShot { .. }) || (matches!(d.mode, FloatMode::Memo { .. }) && pt.y < d.dip(HEADER_H_DIP));
             LRESULT(if cap { HTCAPTION } else { HTCLIENT } as isize)
         }
-        WM_SIZE => { if let Ok(d) = cell_keep.try_borrow() { layout_edit(hwnd, &d); } invalidate(hwnd, false); LRESULT(0) }
+        WM_SIZE => { if let Ok(mut d) = cell_keep.try_borrow_mut() { layout_edit(hwnd, &d); d.sync_backer(hwnd, true); } invalidate(hwnd, false); LRESULT(0) }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32 as f32;
             if new_dpi >= 96.0 { if let Ok(mut d) = cell_keep.try_borrow_mut() { d.dpi = new_dpi; d.rebuild_gdi(); } }
@@ -602,10 +618,13 @@ unsafe extern "system" fn float_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
-            let save_rect = cell_keep.try_borrow().ok().and_then(|d| match &d.mode {
-                FloatMode::Memo { memo_id, pinned_desktop: true, .. } => window_rect(hwnd).map(|wr| (d.core_ptr, Action::SetMemoDesktopRect { memo_id: memo_id.clone(), rect: DesktopRect { x: wr.left, y: wr.top, w: wr.right - wr.left, h: wr.bottom - wr.top }, dpi: d.dpi as u32 })),
-                FloatMode::PinnedShot { .. } => Some((d.core_ptr, Action::SavePinnedShotsState)),
-                _ => None,
+            let save_rect = cell_keep.try_borrow_mut().ok().and_then(|mut d| {
+                d.sync_backer(hwnd, true);
+                match &d.mode {
+                    FloatMode::Memo { memo_id, pinned_desktop: true, .. } => window_rect(hwnd).map(|wr| (d.core_ptr, Action::SetMemoDesktopRect { memo_id: memo_id.clone(), rect: DesktopRect { x: wr.left, y: wr.top, w: wr.right - wr.left, h: wr.bottom - wr.top }, dpi: d.dpi as u32 })),
+                    FloatMode::PinnedShot { .. } => Some((d.core_ptr, Action::SavePinnedShotsState)),
+                    _ => None,
+                }
             });
             if let Some((cp, act)) = save_rect { run_action(&*cp, act); }
             LRESULT(0)
@@ -625,6 +644,7 @@ unsafe extern "system" fn float_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             enum CloseKind { Memo { id: String, rm_empty: bool }, Shot(String), QuickLook, Search }
             let _ = KillTimer(hwnd, ID_TIMER_SAVE_DEBOUNCE);
             if let Ok(mut d) = cell_keep.try_borrow_mut() {
+                d.backer = None;
                 let cp = d.core_ptr;
                 let kind = match &d.mode {
                     FloatMode::Memo { .. } => {
@@ -668,6 +688,8 @@ unsafe fn create_float_window(core_cell: &RefCell<AppCore>, rect: [i32; 4], topm
     let hwnd = CreateWindowExW(ex, cls, w!("ClipLine"), WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_CLIPCHILDREN, rect[0], rect[1], rect[2], rect[3], None, None, hinst, None).ok()?;
     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), opacity, LWA_ALPHA);
     apply_dwm_appearance(hwnd, true, dark);
+    apply_peek_protection(hwnd);
+    set_capture_excluded(hwnd, data.exclude_capture);
     data.rebuild_gdi();
 
     let edit_multi = match &data.mode { FloatMode::Memo { .. } => Some(true), FloatMode::SearchBar { .. } => Some(false), _ => None };
@@ -696,7 +718,8 @@ unsafe fn create_float_window(core_cell: &RefCell<AppCore>, rect: [i32; 4], topm
 
 unsafe fn show_and_focus_edit(hwnd: HWND, caret_end: Option<usize>) {
     show_fg(hwnd);
-    if let Some(Ok(d)) = data_ref(hwnd).map(|c| c.try_borrow()) {
+    if let Some(Ok(mut d)) = data_ref(hwnd).map(|c| c.try_borrow_mut()) {
+        d.sync_backer(hwnd, true);
         if !d.edit_hwnd.0.is_null() {
             let _ = SetFocus(d.edit_hwnd);
             let (s, e) = caret_end.map_or((0, -1isize), |end| (end, end as isize));
@@ -709,9 +732,10 @@ fn spawn_float(
     core_cell: &RefCell<AppCore>, dpi: f32, rect: [i32; 4], topmost: bool, op: u8, mode: FloatMode,
     reg: impl FnOnce(&mut AppCore, HWND),
 ) -> Option<HWND> {
-    let (is_zh, dark) = core_cell.try_borrow().ok().map(|c| (c.config.is_zh(), c.is_dark_theme()))?;
-    let data = FloatWinData::new(core_cell, dpi, is_zh, dark, topmost, op, mode);
-    let hwnd = unsafe { create_float_window(core_cell, rect, topmost, op, dark, data)? };
+    let (is_zh, dark, glass, excl) = core_cell.try_borrow().ok().map(|c| (c.config.is_zh(), c.is_dark_theme(), c.config.data.glass, c.config.data.exclude_capture))?;
+    let eff_op = if glass && matches!(mode, FloatMode::QuickLook { .. } | FloatMode::SearchBar { .. }) { op.min(226) } else { op };
+    let data = FloatWinData::new(core_cell, dpi, is_zh, dark, glass, excl, topmost, eff_op, mode);
+    let hwnd = unsafe { create_float_window(core_cell, rect, topmost, eff_op, dark, data)? };
     if let Ok(mut core) = core_cell.try_borrow_mut() { reg(&mut core, hwnd); }
     Some(hwnd)
 }
@@ -809,7 +833,9 @@ pub fn open_quicklook_window(core_cell: &RefCell<AppCore>, card_id: &str) {
     let sc = (mw / img.bmp.width.max(1) as f32).min(mh / img.bmp.height.max(1) as f32).min(1.0);
     let (cw, ch) = (((img.bmp.width as f32 * sc).round() as i32 + (24.0 * s) as i32).max((380.0 * s) as i32), (img.bmp.height as f32 * sc).round() as i32 + (88.0 * s) as i32);
     let rect = [mon.work.left + ((mon.work.right - mon.work.left) - cw) / 2, mon.work.top + (56.0 * s) as i32, cw, ch];
-    if let Some(hwnd) = spawn_float(core_cell, mon.dpi, rect, true, 255, FloatMode::QuickLook { card_id: card_id.to_string(), img }, |c, h| { c.memo_wins.quicklook_hwnd = Some(h); }) { unsafe { show_fg(hwnd); } }
+    if let Some(hwnd) = spawn_float(core_cell, mon.dpi, rect, true, 255, FloatMode::QuickLook { card_id: card_id.to_string(), img }, |c, h| { c.memo_wins.quicklook_hwnd = Some(h); }) {
+        unsafe { show_fg(hwnd); if let Some(Ok(mut d)) = data_ref(hwnd).map(|c| c.try_borrow_mut()) { d.sync_backer(hwnd, true); } }
+    }
 }
 
 pub fn open_search_window(core_cell: &RefCell<AppCore>) {
@@ -830,8 +856,23 @@ pub fn restore_pinned_desktop_windows(core_cell: &RefCell<AppCore>, pinned_shots
 }
 
 pub fn refresh_all_themes(core_cell: &RefCell<AppCore>) {
-    let Ok((dark, hwnds)) = core_cell.try_borrow().map(|c| (c.is_dark_theme(), c.memo_wins.memos.values().chain(c.memo_wins.shots.values()).copied().chain(c.memo_wins.quicklook_hwnd).chain(c.memo_wins.search_hwnd).collect::<Vec<_>>())) else { return };
+    let Ok((dark, glass, excl, hwnds)) = core_cell.try_borrow().map(|c| (c.is_dark_theme(), c.config.data.glass, c.config.data.exclude_capture, c.memo_wins.memos.values().chain(c.memo_wins.shots.values()).copied().chain(c.memo_wins.quicklook_hwnd).chain(c.memo_wins.search_hwnd).collect::<Vec<_>>())) else { return };
     for hwnd in hwnds {
-        unsafe { apply_dwm_appearance(hwnd, true, dark); if let Some(Ok(mut d)) = data_ref(hwnd).map(|c| c.try_borrow_mut()) { d.dark = dark; d.rebuild_gdi(); } invalidate(hwnd, true); }
+        unsafe {
+            apply_dwm_appearance(hwnd, true, dark);
+            set_capture_excluded(hwnd, excl);
+            if let Some(Ok(mut d)) = data_ref(hwnd).map(|c| c.try_borrow_mut()) {
+                d.dark = dark;
+                d.glass = glass;
+                d.exclude_capture = excl;
+                d.rebuild_gdi();
+                if matches!(d.mode, FloatMode::QuickLook { .. } | FloatMode::SearchBar { .. }) {
+                    d.opacity = if glass { 226 } else { 255 };
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), d.opacity, LWA_ALPHA);
+                }
+                d.sync_backer(hwnd, true);
+            }
+            invalidate(hwnd, true);
+        }
     }
 }

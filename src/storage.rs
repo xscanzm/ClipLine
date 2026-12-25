@@ -69,7 +69,9 @@ pub struct ConfigData {
     #[serde(default = "default_true")] pub inbox_mode: bool,
     #[serde(default = "default_true")] pub watch_clipboard: bool,
     #[serde(default = "default_true")] pub watch_pictures: bool,
-    #[serde(default)] pub watch_desktop: bool,
+    #[serde(default = "default_true")] pub watch_desktop: bool,
+    #[serde(default = "default_true")] pub glass: bool,
+    #[serde(default)] pub exclude_capture: bool,
     #[serde(default)] pub launch_at_login: bool,
     #[serde(default = "default_hotkey")] pub hotkey: String,
     #[serde(default = "default_language")] pub language: String,
@@ -86,7 +88,7 @@ impl Default for ConfigData {
     fn default() -> Self {
         Self {
             sound_on: true, inbox_mode: true, watch_clipboard: true, watch_pictures: true,
-            watch_desktop: false, launch_at_login: false, hotkey: default_hotkey(),
+            watch_desktop: false, glass: true, exclude_capture: false, launch_at_login: false, hotkey: default_hotkey(),
             language: default_language(), theme: ThemeMode::Auto,
             max_screenshots: default_max_screenshots(), auto_clear_hours: DEFAULT_AUTO_CLEAR_HOURS,
             stored_items: Vec::new(), welcomed: false, stored_v2: None, extra: BTreeMap::new(),

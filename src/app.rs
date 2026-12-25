@@ -33,7 +33,11 @@ use crate::sys::{is_in_inbox, normalize_path_key, open_file, open_for_markup, op
 use crate::toast::{self, ToastKind, ToastState};
 use crate::transfer::{self, ClipboardSnapshot, DropPayload, PanelDropTarget, WM_APP_DROP_FILES, WM_APP_DROP_TEXT};
 use crate::watcher::{WatcherHandle, WorkerBridge, WorkerEvent, WM_APP_WORKER_EVENT};
-use crate::win::{fill_wide_buf, get_userdata, msg_box, prompt_custom_auto_clear_hours, register_class, stash_create_userdata, system_uses_dark_theme, MenuBuilder};
+use crate::win::{
+    apply_peek_protection, fill_wide_buf, get_userdata, msg_box, prompt_custom_auto_clear_hours,
+    register_class, set_capture_excluded, stash_create_userdata, system_uses_dark_theme,
+    MenuBuilder,
+};
 
 pub const HOTKEY_TOGGLE: i32 = 1001;
 pub const HOTKEY_COPY_SEL: i32 = 1002;
@@ -407,6 +411,11 @@ pub fn run_application(opts: LaunchOpts) -> windows::core::Result<()> {
         let hinst = register_class(msg_class, Some(msg_wnd_proc), IDC_ARROW, Default::default(), false)?;
         let msg_hwnd = CreateWindowExW(Default::default(), msg_class, w!("ClipLineMsg"), Default::default(), 0, 0, 0, 0, None, None, hinst, Some(core_ptr as *const _))?;
         let (panel_hwnd, toast_hwnd) = (register_and_create_panel(core_ptr)?, toast::register_and_create_toast(core_ptr)?);
+        let init_excl = (*core_ptr).try_borrow().is_ok_and(|c| c.config.data.exclude_capture);
+        apply_peek_protection(panel_hwnd);
+        apply_peek_protection(toast_hwnd);
+        set_capture_excluded(panel_hwnd, init_excl);
+        set_capture_excluded(toast_hwnd, init_excl);
         let drop_target: IDropTarget = PanelDropTarget { msg_hwnd, queue: (*core_ptr).try_borrow().expect("startup").drop_queue.clone() }.into();
         let _ = RegisterDragDrop(panel_hwnd, &drop_target);
         #[allow(clippy::manual_dangling_ptr)]
@@ -521,13 +530,13 @@ fn handle_worker_events(core: &mut AppCore) {
 fn mut_core(cell: &RefCell<AppCore>, f: impl FnOnce(&mut AppCore)) { if let Ok(mut c) = cell.try_borrow_mut() { f(&mut c); } }
 
 fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
-    #[derive(Clone, Copy)] enum BoolFlag { Inbox, WatchClip, WatchPics, WatchDesk, Sound }
+    #[derive(Clone, Copy)] enum BoolFlag { Inbox, WatchClip, WatchPics, WatchDesk, Sound, Glass, ExcludeCapture }
     enum TrayAct { NewMemo, Toggle, Search, ClearAll, Startup, ToggleBool(BoolFlag), ClearHours(u32), CustomClear, Theme(ThemeMode), Lang(&'static str), OpenInbox, CopyContact, About, Quit }
-    let Ok((is_zh, rev, has_items, startup, inbox, w_clip, w_pics, w_desk, sound, clear_h, theme, no_tray, managed_by_hub)) = core_cell.try_borrow().map(|c| (
+    let Ok((is_zh, rev, has_items, startup, inbox, w_clip, w_pics, w_desk, sound, glass, excl_cap, clear_h, theme, no_tray, managed_by_hub)) = core_cell.try_borrow().map(|c| (
         c.config.is_zh(), c.panel.is_revealed, c.state.live_history_count() > 0, c.config.is_launch_at_login(),
         c.config.data.inbox_mode, c.config.data.watch_clipboard, c.config.data.watch_pictures,
-        c.config.data.watch_desktop, c.config.data.sound_on, c.config.data.auto_clear_hours, c.config.data.theme,
-        c.no_tray, c.managed_by_hub,
+        c.config.data.watch_desktop, c.config.data.sound_on, c.config.data.glass, c.config.data.exclude_capture,
+        c.config.data.auto_clear_hours, c.config.data.theme, c.no_tray, c.managed_by_hub,
     )) else { return };
 
     let clear_lbl = format_auto_clear_label(clear_h, is_zh);
@@ -565,6 +574,8 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
         .checked(t(is_zh, "监听系统截图目录 (Pictures)", "Watch Pictures\\Screenshots"), w_pics, TrayAct::ToggleBool(BoolFlag::WatchPics))
         .checked(t(is_zh, "监听桌面图片 (Desktop)", "Watch Desktop images"), w_desk, TrayAct::ToggleBool(BoolFlag::WatchDesk))
         .checked(t(is_zh, "音效提示", "Sounds"), sound, TrayAct::ToggleBool(BoolFlag::Sound))
+        .checked(t(is_zh, "原生毛玻璃背景", "Native glass backdrop"), glass, TrayAct::ToggleBool(BoolFlag::Glass))
+        .checked(t(is_zh, "录屏/截图时隐藏", "Hide from capture"), excl_cap, TrayAct::ToggleBool(BoolFlag::ExcludeCapture))
         .submenu(if is_zh { format!("自动清除历史（{clear_lbl}）") } else { format!("Auto-clear ({clear_lbl})") }, clear_sub)
         .submenu(t(is_zh, "外观主题", "Theme"), theme_sub)
         .submenu(t(is_zh, "语言 / Language", "Language"), lang_sub)
@@ -581,16 +592,28 @@ fn show_tray_menu(core_cell: &RefCell<AppCore>, msg_hwnd: HWND) {
         Some(TrayAct::Search) => { mut_core(core_cell, |c| reveal_panel(c, true, 0.0)); float_win::open_search_window(core_cell); }
         Some(TrayAct::ClearAll) => run_action(core_cell, Action::ClearAllHistory),
         Some(TrayAct::Startup) => if !managed_by_hub { mut_core(core_cell, |c| { let v = !c.config.is_launch_at_login(); c.config.set_launch_at_login(v); }); },
-        Some(TrayAct::ToggleBool(f)) => mut_core(core_cell, |c| {
-            match f {
-                BoolFlag::Inbox => { c.config.data.inbox_mode = !c.config.data.inbox_mode; c.inbox_mode_flag.store(c.config.data.inbox_mode, Ordering::Relaxed); }
-                BoolFlag::WatchClip => c.config.data.watch_clipboard = !c.config.data.watch_clipboard,
-                BoolFlag::WatchPics => { c.config.data.watch_pictures = !c.config.data.watch_pictures; c.watch_pictures_flag.store(c.config.data.watch_pictures, Ordering::Relaxed); }
-                BoolFlag::WatchDesk => { c.config.data.watch_desktop = !c.config.data.watch_desktop; c.watch_desktop_flag.store(c.config.data.watch_desktop, Ordering::Relaxed); }
-                BoolFlag::Sound => c.config.data.sound_on = !c.config.data.sound_on,
-            }
-            c.config.save();
-        }),
+        Some(TrayAct::ToggleBool(f)) => {
+            let need_refresh_floats = matches!(f, BoolFlag::Glass | BoolFlag::ExcludeCapture);
+            mut_core(core_cell, |c| {
+                match f {
+                    BoolFlag::Inbox => { c.config.data.inbox_mode = !c.config.data.inbox_mode; c.inbox_mode_flag.store(c.config.data.inbox_mode, Ordering::Relaxed); }
+                    BoolFlag::WatchClip => c.config.data.watch_clipboard = !c.config.data.watch_clipboard,
+                    BoolFlag::WatchPics => { c.config.data.watch_pictures = !c.config.data.watch_pictures; c.watch_pictures_flag.store(c.config.data.watch_pictures, Ordering::Relaxed); }
+                    BoolFlag::WatchDesk => { c.config.data.watch_desktop = !c.config.data.watch_desktop; c.watch_desktop_flag.store(c.config.data.watch_desktop, Ordering::Relaxed); }
+                    BoolFlag::Sound => c.config.data.sound_on = !c.config.data.sound_on,
+                    BoolFlag::Glass => { c.config.data.glass = !c.config.data.glass; toast::sync_toast_backer(c); }
+                    BoolFlag::ExcludeCapture => {
+                        c.config.data.exclude_capture = !c.config.data.exclude_capture;
+                        let ex = c.config.data.exclude_capture;
+                        set_capture_excluded(c.panel.hwnd, ex);
+                        set_capture_excluded(c.toast.hwnd, ex);
+                        toast::sync_toast_backer(c);
+                    }
+                }
+                c.config.save();
+            });
+            if need_refresh_floats { float_win::refresh_all_themes(core_cell); }
+        }
         Some(TrayAct::ClearHours(h)) => mut_core(core_cell, |c| c.set_auto_clear_hours(h)),
         Some(TrayAct::CustomClear) => if let Some(h) = prompt_custom_auto_clear_hours(clear_h, is_zh) { mut_core(core_cell, |c| c.set_auto_clear_hours(h)); },
         Some(TrayAct::Theme(m)) => { mut_core(core_cell, |c| { c.config.data.theme = m; c.config.save(); if c.panel.is_revealed { render_and_present(c); } }); float_win::refresh_all_themes(core_cell); }
@@ -635,7 +658,7 @@ fn quit_app(core_cell: &RefCell<AppCore>, post_quit: bool) {
         let flushed = c.state.flush_all_undo();
         c.recycle_paths(flushed);
         c.save_notes(); c.save_state();
-        c.renderer.release_surface(); c.toast.surface = None;
+        c.renderer.release_surface(); c.toast.backer = None; c.toast.surface = None;
         Ok((c.msg_hwnd, c.panel.hwnd, c.toast.hwnd, c.memo_wins.take_all_hwnds(), c.watcher.take(), c.no_tray))
     }).unwrap_or(Err(())) else { return };
     if !no_tray {

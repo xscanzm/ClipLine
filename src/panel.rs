@@ -28,7 +28,7 @@ use crate::layout::{
 };
 use crate::model::{now_unix_secs, rand_range_f32};
 use crate::storage::get_inbox_dir;
-use crate::sys::{is_fullscreen_active, is_in_inbox};
+use crate::sys::{is_fullscreen_active, is_in_inbox, is_screenshot_tool_active};
 use crate::transfer;
 use crate::win::{get_userdata, is_key_down, lparam_pt, monitor_from_point, msg_box, register_class, stash_create_userdata, track_mouse_leave, MenuBuilder, MonitorInfo, SlideAnim, SlideMode};
 
@@ -220,7 +220,7 @@ fn on_hover_tick(core: &mut AppCore) {
             set_hover_timer_interval(&mut core.panel, 45);
             if now_inst.duration_since(*core.panel.hot_zone_since.get_or_insert(now_inst)).as_secs_f32() >= 0.25 {
                 core.panel.hot_zone_since = None;
-                if !is_fullscreen_active(core.panel.hwnd, mon) { reveal_panel(core, false, 0.0); }
+                if !is_fullscreen_active(core.panel.hwnd, mon) && !is_screenshot_tool_active() { reveal_panel(core, false, 0.0); }
             }
         } else {
             core.panel.hot_zone_since = None;

@@ -3,7 +3,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use windows::core::{w, GUID, PCWSTR};
+use windows::core::{w, GUID, IUnknown, Interface, PCWSTR};
+use windows::Foundation::Numerics::Vector2;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionGeometricClip, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
+    SpriteVisual,
+};
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
 use windows::Win32::Foundation::{
     GlobalFree, COLORREF, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -33,20 +41,22 @@ use windows::Win32::UI::Shell::SHGetKnownFolderPath;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetDlgItem, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
-    LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TrackPopupMenuEx, TranslateMessage, UpdateLayeredWindow, BN_CLICKED, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW,
-    ES_AUTOHSCROLL, ES_NUMBER, GWLP_USERDATA, HMENU, HWND_TOPMOST, IDCANCEL, IDC_ARROW,
-    IDI_APPLICATION, IDOK, MB_ICONWARNING, MB_OK, MENU_ITEM_FLAGS, MESSAGEBOX_RESULT,
-    MESSAGEBOX_STYLE, MF_CHECKED,
-    MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE,
-    SWP_NOSIZE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_NULL,
-    WM_QUIT, WM_SETFONT, WNDCLASSEXW, WNDCLASS_STYLES, WNDPROC, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    IsDialogMessageW, IsWindow, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+    UpdateLayeredWindow, BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW, ES_AUTOHSCROLL, ES_NUMBER,
+    GWLP_USERDATA, GW_HWNDNEXT, HMENU, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDCANCEL,
+    IDC_ARROW, IDI_APPLICATION, IDOK, MB_ICONWARNING, MB_OK, MENU_ITEM_FLAGS, MESSAGEBOX_RESULT,
+    MESSAGEBOX_STYLE, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WDA_NONE,
+    WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORSTATIC, WM_NCHITTEST, WM_NULL, WM_QUIT, WM_SETFONT, WNDCLASSEXW, WNDCLASS_STYLES,
+    WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::i18n::t;
@@ -177,6 +187,133 @@ pub fn apply_dwm_appearance(hwnd: HWND, rounded: bool, dark: bool) {
         }
         let dark_val = i32::from(dark);
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &dark_val as *const i32 as *const _, 4);
+    }
+}
+
+pub fn apply_peek_protection(hwnd: HWND) {
+    if hwnd.0.is_null() { return; }
+    let one: u32 = 1;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(12), &one as *const u32 as *const _, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(11), &one as *const u32 as *const _, 4);
+    }
+}
+
+pub fn set_capture_excluded(hwnd: HWND, excluded: bool) {
+    if hwnd.0.is_null() { return; }
+    let aff = if excluded { WINDOW_DISPLAY_AFFINITY(0x11) } else { WDA_NONE };
+    unsafe { let _ = SetWindowDisplayAffinity(hwnd, aff); }
+}
+
+#[repr(C)]
+struct DqOpts { dw_size: u32, thread_type: i32, apartment_type: i32 }
+#[link(name = "coremessaging")]
+extern "system" {
+    fn CreateDispatcherQueueController(options: DqOpts, controller: *mut *mut std::ffi::c_void) -> i32;
+}
+struct CompRt { _q: IUnknown, comp: Compositor }
+thread_local! { static COMP_RT: RefCell<Option<Result<CompRt, ()>>> = const { RefCell::new(None) }; }
+
+unsafe extern "system" fn glass_backer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST { return LRESULT(HTTRANSPARENT as isize); }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+fn with_comp<R>(f: impl FnOnce(&Compositor) -> Option<R>) -> Option<R> {
+    COMP_RT.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        if slot.is_none() {
+            let init = (|| -> Result<CompRt, ()> {
+                unsafe {
+                    let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+                    let mut raw_q: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let hr = CreateDispatcherQueueController(DqOpts { dw_size: std::mem::size_of::<DqOpts>() as u32, thread_type: 2, apartment_type: 2 }, &mut raw_q);
+                    if hr < 0 || raw_q.is_null() { return Err(()); }
+                    Ok(CompRt { _q: IUnknown::from_raw(raw_q), comp: Compositor::new().map_err(|_| ())? })
+                }
+            })();
+            *slot = Some(init);
+        }
+        f(&slot.as_ref()?.as_ref().ok()?.comp)
+    })
+}
+
+pub struct GlassBacker {
+    pub hwnd: HWND, target: Option<DesktopWindowTarget>, _root: ContainerVisual,
+    visual: SpriteVisual, geom: CompositionRoundedRectangleGeometry, _clip: CompositionGeometricClip,
+    rect: [i32; 4], rad: i32, vis: bool, topmost: bool, dark: bool, excl: bool, failed: bool,
+}
+impl GlassBacker {
+    pub fn new(topmost: bool, dark: bool, excl: bool) -> Option<Self> {
+        let cls = w!("ClipLineGlassBackerClass");
+        let hinst = register_class(cls, Some(glass_backer_proc), IDC_ARROW, Default::default(), false).ok()?;
+        let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | if topmost { WS_EX_TOPMOST } else { Default::default() };
+        let hwnd = unsafe { CreateWindowExW(ex, cls, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, hinst, None).ok()? };
+        let (one, dn) = (1u32, 1u32);
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(17), &one as *const u32 as *const _, 4);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(33), &dn as *const u32 as *const _, 4);
+            let dv = u32::from(dark);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &dv as *const u32 as *const _, 4);
+        }
+        apply_peek_protection(hwnd);
+        if excl { set_capture_excluded(hwnd, true); }
+        let made = with_comp(|comp| {
+            let interop: ICompositorDesktopInterop = comp.cast().ok()?;
+            let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false).ok()? };
+            let (root, visual) = (comp.CreateContainerVisual().ok()?, comp.CreateSpriteVisual().ok()?);
+            let (brush, geom) = (comp.CreateHostBackdropBrush().ok()?, comp.CreateRoundedRectangleGeometry().ok()?);
+            let clip = comp.CreateGeometricClipWithGeometry(&geom).ok()?;
+            visual.SetBrush(&brush).ok()?; visual.SetClip(&clip).ok()?;
+            visual.SetSize(Vector2 { X: 1.0, Y: 1.0 }).ok()?; geom.SetSize(Vector2 { X: 1.0, Y: 1.0 }).ok()?;
+            root.Children().ok()?.InsertAtTop(&visual).ok()?; target.SetRoot(&root).ok()?;
+            Some((target, root, visual, geom, clip))
+        });
+        let Some((target, root, visual, geom, clip)) = made else { unsafe { let _ = DestroyWindow(hwnd); } return None; };
+        Some(Self { hwnd, target: Some(target), _root: root, visual, geom, _clip: clip, rect: [0; 4], rad: -1, vis: false, topmost, dark, excl, failed: false })
+    }
+    pub fn hide(&mut self) { if self.vis && !self.hwnd.0.is_null() { self.vis = false; unsafe { let _ = ShowWindow(self.hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE); } } }
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_slot(slot: &mut Option<Self>, owner: HWND, enabled: bool, rect: [i32; 4], rad_px: f32, dark: bool, vis: bool, topmost: bool, excl: bool) {
+        if !enabled { if let Some(b) = slot.as_mut() { b.hide(); } return; }
+        if slot.is_none() && vis && rect[2] > 2 && rect[3] > 2 { *slot = Self::new(topmost, dark, excl); }
+        if let Some(b) = slot.as_mut() { b.sync(owner, rect, rad_px, dark, vis, topmost, excl); }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync(&mut self, owner: HWND, rect: [i32; 4], rad_px: f32, dark: bool, vis: bool, topmost: bool, excl: bool) {
+        if self.failed || self.hwnd.0.is_null() || owner.0.is_null() { return; }
+        if !vis || rect[2] <= 2 || rect[3] <= 2 || unsafe { !IsWindow(owner).as_bool() } { self.hide(); return; }
+        if self.dark != dark { self.dark = dark; let dv = u32::from(dark); unsafe { let _ = DwmSetWindowAttribute(self.hwnd, DWMWINDOWATTRIBUTE(20), &dv as *const u32 as *const _, 4); } }
+        if self.excl != excl { self.excl = excl; set_capture_excluded(self.hwnd, excl); }
+        if self.topmost != topmost {
+            self.topmost = topmost;
+            let ex = unsafe { GetWindowLongPtrW(self.hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE) } as u32;
+            let nx = if topmost { ex | WS_EX_TOPMOST.0 } else { ex & !WS_EX_TOPMOST.0 };
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE, nx as isize);
+                let _ = SetWindowPos(self.hwnd, if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        let ri = rad_px.max(0.0).round() as i32;
+        if self.rect[2] != rect[2] || self.rect[3] != rect[3] || self.rad != ri {
+            let sz = Vector2 { X: rect[2] as f32, Y: rect[3] as f32 };
+            let rr = (ri as f32).min(sz.X * 0.5).min(sz.Y * 0.5).max(0.0);
+            if self.visual.SetSize(sz).is_err() || self.geom.SetSize(sz).is_err() || self.geom.SetCornerRadius(Vector2 { X: rr, Y: rr }).is_err() {
+                self.failed = true; self.hide(); return;
+            }
+            self.rad = ri;
+        }
+        let z_ok = unsafe { GetWindow(owner, GW_HWNDNEXT).ok() == Some(self.hwnd) };
+        if self.vis && z_ok && self.rect == rect { return; }
+        let fl = if z_ok { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { SWP_NOACTIVATE | SWP_SHOWWINDOW };
+        unsafe { let _ = SetWindowPos(self.hwnd, if z_ok { HWND::default() } else { owner }, rect[0], rect[1], rect[2], rect[3], fl); }
+        (self.rect, self.vis) = (rect, true);
+    }
+}
+impl Drop for GlassBacker {
+    fn drop(&mut self) {
+        if let Some(t) = self.target.take() { let _ = t.SetRoot(None); }
+        if !self.hwnd.0.is_null() { unsafe { let _ = DestroyWindow(self.hwnd); } }
     }
 }
 

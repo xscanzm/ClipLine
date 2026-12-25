@@ -23,7 +23,7 @@ use crate::model::{Rgba, UiTheme};
 use crate::panel::reveal_panel;
 use crate::win::{
     cursor_monitor, get_userdata, lparam_pt, register_class, stash_create_userdata, to_wide,
-    track_mouse_leave, LayeredSurface, MonitorInfo, SlideAnim, SlideMode,
+    track_mouse_leave, GlassBacker, LayeredSurface, MonitorInfo, SlideAnim, SlideMode,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -42,7 +42,7 @@ pub enum ToastKind {
 }
 
 pub struct ToastState {
-    pub hwnd: HWND, pub mon: MonitorInfo, pub win_w_dip: f32, pub pill_w_dip: f32,
+    pub hwnd: HWND, pub backer: Option<GlassBacker>, pub mon: MonitorInfo, pub win_w_dip: f32, pub pill_w_dip: f32,
     pub visible: bool, pub anim: SlideAnim, pub anim_running: bool,
     pub hovered: bool, pub hover_undo: bool, pub tracking_leave: bool, pub expand_armed: bool,
     pub kind: Option<ToastKind>, pub undo_btn_rect: Rect, pub surface: Option<LayeredSurface>,
@@ -58,7 +58,7 @@ unsafe fn measure_w(dw: &IDWriteFactory, s: &str, fmt: &IDWriteTextFormat, max_w
 impl ToastState {
     pub fn new() -> Self {
         Self {
-            hwnd: HWND::default(), mon: MonitorInfo::default(), win_w_dip: 240.0, pill_w_dip: 224.0,
+            hwnd: HWND::default(), backer: None, mon: MonitorInfo::default(), win_w_dip: 240.0, pill_w_dip: 224.0,
             visible: false, anim: SlideAnim::new(-TOAST_WIN_H, 0.18), anim_running: false,
             hovered: false, hover_undo: false, tracking_leave: false, expand_armed: false,
             kind: None, undo_btn_rect: Rect::default(), surface: None,
@@ -144,6 +144,19 @@ fn set_anim(toast: &mut ToastState, on: bool) {
     unsafe { if on { SetTimer(toast.hwnd, ID_TOAST_ANIM, 16, None); } else { let _ = KillTimer(toast.hwnd, ID_TOAST_ANIM); } }
 }
 
+pub fn sync_toast_backer(core: &mut AppCore) {
+    let (x, y) = core.toast.window_pixel_pos();
+    let s = core.toast.mon.scale();
+    let rect = [
+        x + (8.0 * s).round() as i32,
+        y + (4.0 * s).round() as i32,
+        (core.toast.pill_w_dip * s).round() as i32,
+        (TOAST_PILL_H * s).round() as i32,
+    ];
+    let (glass, dark, excl, owner, vis) = (core.config.data.glass, core.is_dark_theme(), core.config.data.exclude_capture, core.toast.hwnd, core.toast.visible);
+    GlassBacker::sync_slot(&mut core.toast.backer, owner, glass, rect, (TOAST_PILL_H * 0.5) * s, dark, vis, true, excl);
+}
+
 fn render_and_present_toast(core: &mut AppCore) -> bool {
     let (dark, is_zh) = (core.is_dark_theme(), core.config.is_zh());
     if core.toast.render_current(&core.renderer.d2d_factory, &core.renderer.dwrite_factory, &core.renderer.round_cap_style, &core.renderer.formats, dark, is_zh).is_err() {
@@ -151,6 +164,7 @@ fn render_and_present_toast(core: &mut AppCore) -> bool {
     }
     let (x, y) = core.toast.window_pixel_pos();
     if let Some(s) = &core.toast.surface { s.present(core.toast.hwnd, x, y); }
+    sync_toast_backer(core);
     true
 }
 
@@ -167,6 +181,7 @@ pub fn show_toast(core: &mut AppCore, kind: ToastKind, hold_ms: u32) {
         let _ = SetWindowPos(core.toast.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let _ = KillTimer(core.toast.hwnd, ID_TOAST_HOLD);
     }
+    sync_toast_backer(core);
     if was_vis && core.toast.anim.mode == SlideMode::Idle && (core.toast.anim.offset_y - TOAST_VISIBLE_Y).abs() < 0.5 {
         unsafe { SetTimer(core.toast.hwnd, ID_TOAST_HOLD, hold_ms, None); }
     } else {
@@ -178,6 +193,7 @@ pub fn show_toast(core: &mut AppCore, kind: ToastKind, hold_ms: u32) {
 pub fn dismiss_toast(core: &mut AppCore) {
     if core.toast.hwnd.0.is_null() { return; }
     set_anim(&mut core.toast, false);
+    if let Some(b) = core.toast.backer.as_mut() { b.hide(); }
     unsafe { let _ = (KillTimer(core.toast.hwnd, ID_TOAST_HOLD), KillTimer(core.toast.hwnd, ID_TOAST_EXPAND), ShowWindow(core.toast.hwnd, SW_HIDE)); }
     (core.toast.visible, core.toast.hovered, core.toast.hover_undo, core.toast.tracking_leave, core.toast.expand_armed) = (false, false, false, false, false);
     (core.toast.anim.mode, core.toast.anim.offset_y) = (SlideMode::Idle, -TOAST_WIN_H);
@@ -236,6 +252,7 @@ pub unsafe extern "system" fn toast_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARA
                         let done = core.toast.anim.tick(Instant::now());
                         let (x, y) = core.toast.window_pixel_pos();
                         LayeredSurface::move_window(hwnd, x, y);
+                        sync_toast_backer(&mut core);
                         if let Some(mode) = done {
                             set_anim(&mut core.toast, false);
                             if mode == SlideMode::SlidingIn && !core.toast.hovered {

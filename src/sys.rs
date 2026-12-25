@@ -8,18 +8,25 @@ use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::{
     SHFileOperationW, SHQueryUserNotificationState, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_BUSY,
-    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHFILEOPSTRUCTW,
+    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsZoomed, GWL_STYLE,
-    SW_SHOWNORMAL, WS_CAPTION, WS_THICKFRAME,
+    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    IsZoomed, GWL_STYLE, SW_SHOWNORMAL, WS_CAPTION, WS_THICKFRAME,
 };
 
 use crate::storage::get_desktop_dir;
 use crate::win::{monitor_from_rect, to_wide_null};
+
+const SHOT_TOOL_STEMS: &[&str] = &[
+    "snippingtool", "screenclippinghost", "screensketch", "sharex", "snipaste",
+    "pixpin", "greenshot", "lightshot", "fscapture", "faststonecapture", "flameshot",
+];
 
 pub fn strip_unc_prefix(path: &Path) -> PathBuf {
     path.to_string_lossy().strip_prefix(r"\\?\").map(PathBuf::from).unwrap_or_else(|| path.to_path_buf())
@@ -118,36 +125,65 @@ pub fn save_to_desktop(path: &Path) -> Option<PathBuf> {
     })
 }
 
+pub fn is_shot_tool_stem(stem: &str) -> bool {
+    let low = stem.trim().to_ascii_lowercase();
+    SHOT_TOOL_STEMS.contains(&low.as_str())
+}
+
+fn fg_exe_stem(hwnd: HWND) -> String {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 { return String::new(); }
+        let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(hp, Default::default(), windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(hp);
+        if !ok || len == 0 { return String::new(); }
+        let full = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+        Path::new(&full).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string()
+    }
+}
+
+pub fn is_screenshot_tool_active() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    !fg.0.is_null() && is_shot_tool_stem(&fg_exe_stem(fg))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decide_fullscreen(
+    fg_stem: &str, fg_class: &str, is_zoomed: bool, has_frame: bool,
+    quns_strict_fs: bool, fg_rect: RECT, mon_rect: RECT, same_monitor: bool,
+) -> bool {
+    if !same_monitor || is_shot_tool_stem(fg_stem) { return false; }
+    if fg_stem.eq_ignore_ascii_case("explorer") || matches!(fg_class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return false;
+    }
+    if is_zoomed && has_frame { return false; }
+    let covers = fg_rect.left <= mon_rect.left + 2 && fg_rect.top <= mon_rect.top + 2
+        && fg_rect.right >= mon_rect.right - 2 && fg_rect.bottom >= mon_rect.bottom - 2;
+    if quns_strict_fs { covers || !has_frame } else { covers && !has_frame }
+}
+
 pub fn is_fullscreen_active(self_hwnd: HWND, monitor_rect: RECT) -> bool {
     unsafe {
-        if let Ok(quns) = SHQueryUserNotificationState() {
-            if matches!(quns, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_BUSY) {
-                return true;
-            }
-            if quns != QUNS_ACCEPTS_NOTIFICATIONS {
-                return false;
-            }
-        }
         let fg = GetForegroundWindow();
-        if fg.0.is_null() || fg == self_hwnd {
-            return false;
-        }
+        if fg.0.is_null() || fg == self_hwnd { return false; }
+        let stem = fg_exe_stem(fg);
         let mut cls_buf = [0u16; 128];
         let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
         let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
-        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") || IsZoomed(fg).as_bool() {
-            return false;
-        }
-        let style = GetWindowLongW(fg, GWL_STYLE);
-        if (style & WS_CAPTION.0 as i32) == WS_CAPTION.0 as i32 || (style & WS_THICKFRAME.0 as i32) != 0 {
-            return false;
-        }
         let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
-            return false;
-        }
-        let _ = monitor_from_rect(r);
-        r.left <= monitor_rect.left && r.top <= monitor_rect.top && r.right >= monitor_rect.right && r.bottom >= monitor_rect.bottom
+        if GetWindowRect(fg, &mut r).is_err() { return false; }
+        let mon_info = monitor_from_rect(monitor_rect);
+        let fg_hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let target_hmon = windows::Win32::Graphics::Gdi::MonitorFromRect(&mon_info.monitor, MONITOR_DEFAULTTONEAREST);
+        let same_monitor = !fg_hmon.is_invalid() && fg_hmon == target_hmon;
+        let style = GetWindowLongW(fg, GWL_STYLE);
+        let has_frame = (style & WS_CAPTION.0 as i32) == WS_CAPTION.0 as i32 || (style & WS_THICKFRAME.0 as i32) != 0;
+        let quns_strict = SHQueryUserNotificationState().is_ok_and(|q| matches!(q, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE));
+        decide_fullscreen(&stem, &cls, IsZoomed(fg).as_bool(), has_frame, quns_strict, r, mon_info.monitor, same_monitor)
     }
 }
 
@@ -241,5 +277,16 @@ mod tests {
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert!(wav.len() > 20000);
+    }
+
+    #[test]
+    fn fullscreen_and_shot_tool_rules() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(is_shot_tool_stem("PixPin"));
+        assert!(!is_shot_tool_stem("Code"));
+        assert!(!decide_fullscreen("chrome", "Chrome_WidgetWin_1", true, true, true, mon, mon, true));
+        assert!(!decide_fullscreen("Snipaste", "Qt5QWindow", false, false, false, mon, mon, true));
+        assert!(decide_fullscreen("mpv", "mpv", false, false, false, mon, mon, true));
+        assert!(!decide_fullscreen("mpv", "mpv", false, false, true, mon, mon, false));
     }
 }
